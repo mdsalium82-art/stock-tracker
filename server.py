@@ -5,7 +5,7 @@ server environment to switch /api/search to live Apify Adobe Stock data.
 Never put the token in code or GitHub."""
 import base64, hashlib, hmac, json, os, re, secrets, threading, time
 import urllib.error, urllib.parse, urllib.request
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 
@@ -140,7 +140,7 @@ def user_get(email):
         return _local_load().get(email)
 
 _SB_COLS = {"email", "password_hash", "plan", "plan_expires", "pending_plan",
-            "searches_date", "searches_count", "created_at"}
+            "searches_date", "searches_count", "created_at", "disabled"}
 def user_create(user):
     if SUPABASE_URL and SUPABASE_SERVICE_KEY:
         _sb("POST", "stock_users", {k: v for k, v in user.items() if k in _SB_COLS})
@@ -161,6 +161,18 @@ def user_update(email, fields):
             return None
         users[email].update(fields); _local_save(users)
         return users[email]
+
+def users_list():
+    if SUPABASE_URL and SUPABASE_SERVICE_KEY:
+        return _sb("GET", "stock_users?select=*&order=created_at.asc") or []
+    with _lock:
+        return list(_local_load().values())
+
+def is_disabled(user):
+    if not user or user.get("email", "").lower() == OWNER_EMAIL:
+        return False
+    v = user.get("disabled")
+    return v is True or str(v).lower() in ("1", "true", "yes")
 
 def effective_plan(user):
     if not user:
@@ -191,6 +203,7 @@ def public_user(user):
             "pending_plan": user.get("pending_plan"),
             "searches_used_today": usage_of(user),
             "search_limit": PLAN_LIMITS[plan],
+            "disabled": is_disabled(user),
             "owner": user["email"].lower() == OWNER_EMAIL}
 
 def checkout_info(plan, billing, email):
@@ -284,6 +297,41 @@ def _filter_sort(items, q, typ, sort, ai):
 
 def sample_search(q, typ, sort="relevance", ai="all"):
     return _filter_sort(SAMPLE, q, typ, sort, ai)
+
+def extract_contributor_id(text):
+    """Adobe contributor profile link or numeric ID -> ID string, else ''."""
+    t = str(text or "").strip()
+    if t.isdigit():
+        return t
+    m = re.search(r"contributor/(\d+)", t, re.I)
+    return m.group(1) if m else ""
+
+def extract_asset_id(text):
+    """Pure numeric ID or Adobe asset URL -> asset ID string, else ''."""
+    t = str(text or "").strip()
+    if t.isdigit():
+        return t
+    if "adobe.com" not in t.lower():
+        return ""
+    if re.search(r"contributor/\d+", t, re.I):
+        return ""
+    m = re.search(r"(?:asset_id|assetId|id)=(\d{5,})", t)
+    if m:
+        return m.group(1)
+    m = re.search(r"/(\d{5,})(?:[/?#]|$)", t)
+    return m.group(1) if m else ""
+
+def sample_contributor(cid, sort="most_downloaded"):
+    out = []
+    for a in SAMPLE[:12]:
+        b = dict(a); b["contributor_id"] = cid
+        b["contributor_url"] = "https://stock.adobe.com/contributor/" + cid
+        out.append(b)
+    return _filter_sort(out, "", "all", sort, "all")
+
+def sample_asset(aid):
+    b = dict(SAMPLE[0]); b["asset_id"] = aid
+    return [b]
 
 def _num(v):
     if isinstance(v, (int, float)):
@@ -445,7 +493,17 @@ _TYPE_MAP = {"vector": "vector", "photo": "photo",
              "illustration": "illustration", "video": "video",
              "template": "template", "3d": "3d", "audio": "audio"}
 
-def _apify_payload(q, typ, sort="relevance", needed=PER_PAGE):
+def _apify_payload(q, typ, sort="relevance", needed=PER_PAGE,
+                   contributor="", asset=""):
+    if asset:
+        return {"assetIds": [asset], "maxItems": 1}
+    if contributor:
+        payload = {"contributorIds": [contributor], "maxItems": needed}
+        if sort in _SORT_MAP:
+            payload["sortBy"] = _SORT_MAP[sort]
+        if typ and typ != "all" and typ in _TYPE_MAP:
+            payload["assetTypes"] = [_TYPE_MAP[typ]]
+        return payload
     payload = {"searchQueries": [q or "id card icon"],
                "maxItems": needed, "maxItemsPerSearch": needed}
     if sort in _SORT_MAP:  # relevance: omit sortBy (actor default)
@@ -454,23 +512,25 @@ def _apify_payload(q, typ, sort="relevance", needed=PER_PAGE):
         payload["assetTypes"] = [_TYPE_MAP[typ]]
     return payload
 
-def apify_search(q, typ, sort="relevance", ai="all", needed=PER_PAGE):
+def apify_search(q, typ, sort="relevance", ai="all", needed=PER_PAGE,
+                 contributor="", asset=""):
     """Live route (only when APIFY_TOKEN is set). Verified actor:
     cliqtomedia~adobe-stock-scraper (APIFY_ACTOR_ID env overrides).
     Successful results cached 24h to save Apify cost; a larger cached
     fetch is reused (truncated) for a smaller page request."""
-    base = ((q or "").strip().lower(), typ or "all", sort or "relevance", ai or "all")
+    base = ((q or "").strip().lower(), typ or "all", sort or "relevance", ai or "all",
+            contributor or "", asset or "")
     key = base + (needed,)
     with _lock:
         now = time.time()
-        candidates = [(k[4], v[1]) for k, v in _APIFY_CACHE.items()
-                      if k[:4] == base and k[4] >= needed and v[0] > now]
+        candidates = [(k[6], v[1]) for k, v in _APIFY_CACHE.items()
+                      if k[:6] == base and k[6] >= needed and v[0] > now]
         if candidates:
             candidates.sort(key=lambda c: c[0])
             return [dict(x) for x in candidates[0][1][:needed]]
     url = (f"https://api.apify.com/v2/acts/{urllib.parse.quote(APIFY_ACTOR_ID, safe='~')}"
            f"/run-sync-get-dataset-items?token={urllib.parse.quote(APIFY_TOKEN)}&timeout=120")
-    payload = _apify_payload(q, typ, sort, needed)
+    payload = _apify_payload(q, typ, sort, needed, contributor, asset)
     try:
         req = urllib.request.Request(url, data=json.dumps(payload).encode(),
                                      headers={"Content-Type": "application/json"})
@@ -487,7 +547,7 @@ def apify_search(q, typ, sort="relevance", ai="all", needed=PER_PAGE):
         items = items.get("items") or items.get("results") or items.get("data") or []
     out = [x for x in (_normalize_item(it) for it in items) if x]
     # Live results already match the keyword; only apply type/ai/sort locally.
-    result = _filter_sort(out, "", typ, sort, ai)[:needed]
+    result = _filter_sort(out, "", "all" if asset else typ, sort, ai)[:1 if asset else needed]
     with _lock:
         _APIFY_CACHE[key] = (time.time() + _APIFY_CACHE_TTL,
                              [dict(x) for x in result])
@@ -497,13 +557,20 @@ def _paginate(results, page):
     start = (page - 1) * PER_PAGE
     return results[start:start + PER_PAGE], (len(results) == page * PER_PAGE and page < MAX_PAGE)
 
-def search(q, typ, sort="relevance", ai="all", page=1):
+def search(q, typ, sort="relevance", ai="all", page=1, contributor="", asset=""):
+    def fallback():
+        if asset:
+            return sample_asset(asset)
+        if contributor:
+            return sample_contributor(contributor, sort)
+        return sample_search(q, typ, sort, ai)
     if APIFY_TOKEN:
         try:
-            return apify_search(q, typ, sort, ai, needed=page * PER_PAGE), "live", None
+            return apify_search(q, typ, sort, ai, needed=page * PER_PAGE,
+                                contributor=contributor, asset=asset), "live", None
         except Exception as e:  # fall back, but say so — never fake live
-            return sample_search(q, typ, sort, ai), "sample", f"Live data error: {e}"
-    return sample_search(q, typ, sort, ai), "sample", None
+            return fallback(), "sample", f"Live data error: {e}"
+    return fallback(), "sample", None
 
 PAGE = r"""<!DOCTYPE html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
@@ -564,48 +631,56 @@ body.dark .radios button.on{background:var(--orange)}
 .stats{display:grid;grid-template-columns:repeat(4,1fr);gap:15px;margin:16px 0 20px}
 .stat{background:var(--card);border:1px solid var(--line);border-radius:16px;padding:17px}
 .stat small{color:var(--mut)}.stat .n{font-size:29px;font-weight:800;margin-top:4px}
-.grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:18px}
+.grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:18px;align-items:stretch}
 .pager{display:flex;gap:14px;align-items:center;justify-content:center;margin:22px 0 6px;font-weight:700}.pager .btn:disabled{opacity:.4;cursor:not-allowed}
-.card{background:var(--card);border:1px solid var(--line);border-radius:22px;overflow:hidden;box-shadow:0 4px 18px rgba(11,30,58,.07);display:flex;flex-direction:column;min-width:0;width:100%}
-.thumb{aspect-ratio:16/10;min-height:210px;background:#f7f1e5;display:grid;place-items:center;position:relative;overflow:hidden}
+.card{background:var(--card);border:1px solid var(--line);border-radius:22px;overflow:hidden;box-shadow:0 4px 18px rgba(11,30,58,.07);display:flex;flex-direction:column;min-width:0;width:100%;height:100%}
+.thumb{flex:none;height:230px;min-height:230px;background:#f7f1e5;display:grid;place-items:center;position:relative;overflow:hidden}
 body.dark .thumb{background:#16294f}
 .thumb img{width:100%;height:100%;object-fit:contain}
 .thumb video{width:100%;height:100%;object-fit:cover;cursor:pointer;background:#000}
 .playbtn{position:absolute;top:50%;left:50%;transform:translate(-50%,-50%);width:56px;height:56px;border-radius:50%;border:0;background:rgba(11,30,58,.72);color:#fff;font-size:21px;cursor:pointer;display:grid;place-items:center;transition:opacity .2s;z-index:2}
 .thumb.playing .playbtn{opacity:0;pointer-events:none}
 a.playbtn{text-decoration:none}
-.ai{position:absolute;top:12px;left:12px;background:#fff;border-radius:8px;font-size:12px;font-weight:700;padding:4px 10px;color:#c2410c;z-index:3}
+.selcheck{position:absolute;top:12px;left:12px;width:24px;height:24px;accent-color:#2563eb;cursor:pointer;z-index:4;background:#fff;border-radius:6px;box-shadow:0 3px 12px rgba(11,30,58,.18)}
+.ai{position:absolute;top:12px;left:46px;background:#fff;border-radius:8px;font-size:12px;font-weight:700;padding:4px 10px;color:#c2410c;z-index:3}
 .heart{position:absolute;top:12px;right:12px;width:44px;height:44px;border-radius:50%;border:0;background:#fff;font-size:20px;cursor:pointer;color:#94a7c4;line-height:1;box-shadow:0 3px 12px rgba(11,30,58,.18);z-index:3}
 .heart.on{color:#e11d48}
 .thumbbtns{position:absolute;right:12px;bottom:12px;display:flex;gap:8px;z-index:3}
 .iconbtn{width:42px;height:42px;border-radius:12px;border:0;background:#fff;color:var(--navy);font-size:18px;cursor:pointer;display:grid;place-items:center;box-shadow:0 3px 12px rgba(11,30,58,.16);text-decoration:none}
 .iconbtn:hover{color:var(--orange)}
 .body{padding:14px;display:flex;flex-direction:column;gap:12px;flex:1}
-.titlebox{background:var(--soft);border-radius:14px;padding:13px 14px;display:flex;gap:10px;align-items:flex-start}
-.titlebox h3{font-size:16.5px;line-height:1.4;flex:1}
+.titlebox{background:var(--soft);border-radius:14px;padding:12px 14px;display:flex;gap:10px;align-items:flex-start;flex:none;height:72px;overflow:hidden}
+.titlebox.open{height:auto;overflow:visible}
+.titleacts{display:flex;gap:6px;align-items:center;flex:none}
+.titleall{border:0;background:none;color:#2563eb;font-weight:700;font-size:13.5px;cursor:pointer;padding:2px}
+.titlebox h3{font-size:16px;line-height:1.4;flex:1;min-width:0;overflow:hidden;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical}
+.titlebox.open h3{display:block;-webkit-line-clamp:unset;overflow:visible}
 .titlebox h3 a{color:inherit;text-decoration:none}
 .titlebox h3 a:hover{text-decoration:underline;color:var(--orange)}
 .copyicon{border:0;background:none;color:var(--mut);font-size:18px;cursor:pointer;padding:2px;flex:none}
 .copyicon:hover{color:var(--orange)}
-.statboxes{display:grid;grid-template-columns:1fr 1.25fr;gap:10px}
-.dlbox{background:#b6e61e;color:#0b1e3a;border-radius:14px;padding:12px 14px;position:relative}
-.perfbox{background:linear-gradient(120deg,#2563eb,#06b6d4);color:#fff;border-radius:14px;padding:12px 14px;position:relative}
+.statboxes{display:grid;grid-template-columns:1fr 1.25fr;gap:10px;flex:none;align-items:stretch}
+.dlbox{background:#b6e61e;color:#0b1e3a;border-radius:14px;padding:12px 14px;position:relative;min-height:88px;height:100%}
+.perfbox{background:linear-gradient(120deg,#2563eb,#06b6d4);color:#fff;border-radius:14px;padding:12px 14px;position:relative;min-height:88px;height:100%}
+.perfbox.perf-mid{background:linear-gradient(120deg,#16a34a,#22c55e)}
+.perfbox.perf-high{background:linear-gradient(120deg,#f97316,#f59e0b)}
+.perfbox.perf-top{background:linear-gradient(120deg,#dc2626,#f97316)}
 .dlbox small,.perfbox small{font-size:11.5px;font-weight:800;letter-spacing:.06em}
 .dlbox .big,.perfbox .big{font-size:30px;font-weight:800;line-height:1.15}
 .perfbox .big span{font-size:15px;font-weight:700}
 .statboxes .sicon{position:absolute;top:10px;right:12px;font-size:16px;opacity:.85}
-.chiprow{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+.chiprow{display:flex;gap:8px;flex-wrap:wrap;align-items:flex-start;align-content:flex-start;flex:none;min-height:76px}
 .mchip{background:var(--card);border:1px solid var(--line);color:var(--mut);border-radius:10px;padding:6px 12px;font-size:13px;font-weight:600;max-width:46%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .mchip.typechip{color:#1d4ed8;border-color:#c9d6ee;text-transform:capitalize}
 .mchip.datechip{color:#15803d;border-color:#bbf7d0;background:#f0fdf4;margin-left:auto;max-width:none}
 body.dark .mchip.datechip{background:#123324}
-.contribbar{display:flex;align-items:center;gap:10px;background:#f3e8ff;border-radius:14px;padding:11px 14px;color:#0b1e3a;text-decoration:none;font-weight:700;font-size:15px}
+.contribbar{display:flex;align-items:center;gap:10px;background:#f3e8ff;border-radius:14px;padding:11px 14px;flex:none;min-height:50px;color:#0b1e3a;text-decoration:none;font-weight:700;font-size:15px}
 body.dark .contribbar{background:#2a2145;color:#eaf1ff}
 .contribbar .person{background:#b6e61e;color:#0b1e3a;border-radius:7px;width:26px;height:26px;display:grid;place-items:center;font-size:14px;flex:none}
 .contribbar .cname{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .contribbar .country{border:1.5px solid #b6e61e;background:#fff;color:#0b1e3a;border-radius:999px;padding:3px 12px;font-size:13px;font-weight:600;flex:none}
 .contribbar .arrow{margin-left:auto;color:#a855f7;font-size:19px;flex:none}
-.kwbox{border:1.5px solid #d9f99d;background:#fcfff0;border-radius:16px;padding:13px 14px;margin-top:auto}
+.kwbox{border:1.5px solid #d9f99d;background:#fcfff0;border-radius:16px;padding:13px 14px;margin-top:auto;min-height:138px}
 body.dark .kwbox{background:#1a2b16;border-color:#3f6212}
 .kwhead{display:flex;align-items:center;gap:8px;font-weight:800;letter-spacing:.04em;font-size:14.5px}
 .kwcount{background:#b6e61e;color:#0b1e3a;border-radius:999px;padding:1px 11px;font-size:13px}
@@ -620,6 +695,20 @@ body.dark .kwbox{background:#1a2b16;border-color:#3f6212}
 .empty h3{color:var(--ink);margin-bottom:6px}
 .panel{background:var(--card);border:1px solid var(--line);border-radius:18px;padding:20px;margin-top:22px;display:none}
 .panel.show{display:block}
+.hint{color:var(--mut);font-size:13.5px;margin-top:10px}
+.portform{display:flex;gap:10px;flex-wrap:wrap}
+.portform .in{flex:1;min-width:240px;display:flex;align-items:center;gap:8px;border:1.5px solid var(--line);border-radius:12px;padding:0 14px;background:var(--card)}
+.portform input{flex:1;border:0;outline:0;background:transparent;color:var(--ink);font-size:15px;padding:13px 0;min-width:0}
+.tracked{display:flex;gap:8px;flex-wrap:wrap;margin-top:14px}
+.profilehead{display:none;background:linear-gradient(120deg,#071a3d,#123a7a);color:#fff;border-radius:18px;padding:20px;margin:0 0 18px}
+.profilehead.show{display:block}
+.profilehead h2{font-size:24px;margin-bottom:4px}
+.profilehead .pstats{display:flex;gap:22px;flex-wrap:wrap;margin-top:12px}
+.profilehead .pstats small{display:block;opacity:.75;font-weight:700;letter-spacing:.04em}
+.profilehead .pstats b{font-size:22px}
+.profilehead select{background:#fff;color:#0b1e3a;border:0;border-radius:10px;padding:9px 12px;font-weight:700;cursor:pointer}
+.contribbar .cmain{display:flex;align-items:center;gap:10px;flex:1;min-width:0;color:inherit;text-decoration:none}
+.contribbar .cext{color:#a855f7;text-decoration:none;font-weight:800;padding:4px 6px;flex:none}
 .panel h2{font-size:21px;margin-bottom:12px}
 .savedrow{display:flex;justify-content:space-between;gap:10px;padding:11px 2px;border-top:1px solid var(--line);font-size:14.5px;align-items:center}
 .savedrow small{color:var(--mut)}
@@ -646,6 +735,24 @@ footer{color:var(--mut);font-size:13px;margin:34px 0 10px;text-align:center}
 .modal .x{position:absolute;top:12px;right:14px;border:0;background:none;font-size:20px;cursor:pointer;color:var(--mut)}
 .modal .go{width:100%}
 .dashrow{display:flex;justify-content:space-between;padding:12px 2px;border-top:1px solid var(--line);font-size:15px;text-align:left}
+.ownermodal{max-width:980px;text-align:left;max-height:90vh;overflow:auto}
+.ownermodal h2{text-align:center}
+.ostats{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:12px;margin:16px 0}
+.ostat{background:var(--soft,#eef3fb);border:1px solid var(--line);border-radius:14px;padding:14px;text-align:center}
+.ostat small{display:block;color:var(--mut);font-weight:700;text-transform:uppercase;font-size:11px;letter-spacing:.05em}
+.ostat b{font-size:26px}
+.otablewrap{overflow-x:auto;border:1px solid var(--line);border-radius:14px;margin-top:10px}
+.otable{width:100%;border-collapse:collapse;font-size:14px;min-width:760px}
+.otable th,.otable td{padding:10px;border-top:1px solid var(--line);text-align:left;vertical-align:top}
+.otable th{border-top:0;color:var(--mut);font-size:12px;text-transform:uppercase;letter-spacing:.04em}
+.obadge{display:inline-block;padding:2px 9px;border-radius:999px;background:#e8eefb;font-weight:700;text-transform:capitalize}
+.obadge.pending{background:#fff1d6}.obadge.off{background:#ffe1e1}
+.oacts{display:flex;gap:6px;flex-wrap:wrap}
+.oacts button{border:1px solid var(--line);background:var(--card);color:var(--ink);border-radius:999px;padding:6px 10px;font-weight:700;cursor:pointer}
+.oacts button:hover{border-color:var(--orange);color:var(--orange)}
+.oacts button.approve{background:#0a9d58;color:#fff;border-color:#0a9d58}
+.opending{background:#fff8ea;border:1px solid #f2d492;border-radius:14px;padding:12px 14px;margin:8px 0}
+body.dark .ostat{background:#16294d}body.dark .opending{background:#2a2410}
 .plan{cursor:pointer;transition:border-color .15s,box-shadow .15s,opacity .15s,filter .15s,background .15s}
 .plan.sel{border:3px solid var(--orange);background:linear-gradient(rgba(255,90,0,.09),rgba(255,90,0,.09)),var(--card);box-shadow:0 8px 26px rgba(255,90,0,.22);opacity:1;filter:none}
 .plan.sel button{background:var(--orange);border-color:var(--orange);color:#fff}
@@ -674,7 +781,8 @@ footer{color:var(--mut);font-size:13px;margin:34px 0 10px;text-align:center}
 .paybox img.qr{width:180px;height:180px;display:block;margin:8px auto}
 .paybox .go,.paybox .ghost{width:100%;justify-content:center;text-decoration:none}
 .thumb img{cursor:zoom-in}
-.titlebox h3 button{background:none;border:0;padding:0;font:inherit;color:inherit;text-align:left;cursor:pointer}
+.titlebox h3 button{background:none;border:0;padding:0;font:inherit;color:inherit;text-align:left;cursor:pointer;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;width:100%}
+.titlebox.open h3 button{display:block;-webkit-line-clamp:unset;overflow:visible}
 .titlebox h3 button:hover{text-decoration:underline;color:var(--orange)}
 #lightbox{z-index:70;background:rgba(4,14,34,.78)}
 .lb{background:var(--card);color:var(--ink);border-radius:20px;max-width:920px;width:100%;max-height:92vh;overflow:auto;position:relative;padding:18px;text-align:left}
@@ -689,6 +797,16 @@ body.dark .lbmedia{background:#16294f}
 .lbkw{display:flex;gap:7px;flex-wrap:wrap;margin:12px 0}
 .lblinks{display:flex;gap:10px;flex-wrap:wrap;margin-top:14px}
 .lblinks a{text-decoration:none;display:inline-flex;align-items:center;min-height:48px}
+.toolbar{display:flex;gap:14px;align-items:center;flex-wrap:wrap;background:var(--card);border:1px solid var(--line);border-radius:16px;padding:14px 18px;margin:0 0 18px;box-shadow:0 4px 18px rgba(11,30,58,.05)}
+.toolbar .rescount{font-size:16px;color:var(--mut);padding-right:18px;border-right:1px solid var(--line)}
+.toolbar .rescount b{color:#7c3aed;font-size:22px}
+.toolbar .tbsel{display:flex;align-items:center;gap:8px;color:var(--mut);font-weight:600}
+.toolbar select{background:var(--card);color:var(--ink);border:1px solid var(--line);border-radius:10px;padding:10px 12px;font-size:14.5px;font-weight:600;cursor:pointer}
+.toolbar .spacer{flex:1}
+#selectAllBtn{background:var(--card);color:#2563eb;border:1.5px solid #93c5fd;border-radius:10px;padding:10px 18px;font-weight:700;font-size:14.5px;cursor:pointer}
+#selectAllBtn.on{background:#2563eb;color:#fff}
+#exportBtn{background:#16a34a;color:#fff;border:0;border-radius:10px;padding:11px 20px;font-weight:800;font-size:14.5px;cursor:pointer}
+#exportBtn:hover{background:#15803d}
 @media(max-width:1100px){.grid{grid-template-columns:repeat(2,minmax(0,1fr))!important}.stats{grid-template-columns:repeat(2,1fr)}.plans{grid-template-columns:1fr}}
 @media(max-width:700px){main{padding:22px 13px}h1{font-size:29px}
 .grid{grid-template-columns:1fr!important}.card{width:100%;min-width:0}
@@ -699,20 +817,22 @@ body.dark .lbmedia{background:#16294f}
 .go{flex:1}.ghost{flex:1;justify-content:center}
 .filters{gap:14px}.f{flex:1 1 140px}.f select{width:100%}.radios{flex-wrap:wrap}
 .statboxes{grid-template-columns:1fr 1.25fr}.dlbox .big,.perfbox .big{font-size:32px}
-.thumb{min-height:0}.stats{gap:10px}.stat{padding:14px}.stat .n{font-size:24px}}
+.thumb{height:215px;min-height:215px}.stats{gap:10px}.stat{padding:14px}.stat .n{font-size:24px}
+.toolbar{gap:10px;padding:12px}.toolbar .rescount{border-right:0;padding-right:0}.toolbar .spacer{display:none}.toolbar .tbsel{flex:1}.toolbar select{flex:1;min-width:0}#selectAllBtn,#exportBtn{flex:1}}
 </style></head><body>
 <header class="top"><div class="topin">
  <a class="logo" href="/"><span class="mark">📈</span>Stock Tracker</a>
  <nav class="pillnav" id="pillnav">
   <button class="on" data-nav="search">🔍 Search</button>
   <button data-nav="pro" data-feature="Trending">🔥 Trending <span class="pro">PRO</span></button>
-  <button data-nav="pro" data-feature="Portfolio Tracker">💼 Portfolio <span class="pro">PRO</span></button>
+  <button data-nav="portfolio">💼 Portfolio</button>
   <button data-nav="pro" data-feature="Heat Map">▦ Heat Map <span class="pro">PRO</span></button>
   <button data-nav="tools">🛠 Tools</button>
   <button data-nav="blog">✎ Blog</button>
  </nav>
  <div class="right">
   <span id="authArea"></span>
+  <button class="btn orange" id="ownerBtn" type="button" style="display:none">👑 Owner</button>
   <button class="btn" id="dashBtn">Dashboard</button>
   <button class="btn orange" id="upgradeBtn">UPGRADE</button>
   <button class="btn icon" id="darkBtn" title="Dark mode">🌙</button>
@@ -732,6 +852,7 @@ body.dark .lbmedia{background:#16294f}
    <button type="button" class="ghost" id="imgBtn">🖼 Search by Image <span class="pro">PRO</span></button>
    <button type="button" class="ghost" id="savedBtn">♥ Saved</button>
   </form>
+  <p class="hint">💡 Paste an <b>Asset ID</b> or Adobe asset link above to see that single asset's downloads. Track a contributor in <b>Portfolio</b>.</p>
   <div class="filters">
    <div class="f"><label for="sort">Sort By</label>
     <select id="sort">
@@ -766,6 +887,32 @@ body.dark .lbmedia{background:#16294f}
   <div class="stat"><small>Top downloads</small><div class="n" id="sTop">—</div></div>
   <div class="stat"><small>Avg per month</small><div class="n" id="sAvg">—</div></div>
   <div class="stat"><small>Competition</small><div class="n" id="sComp">—</div></div>
+ </section>
+ <section class="panel" id="portfolioPanel">
+  <h2>💼 Portfolio Tracker</h2>
+  <p style="color:var(--mut);margin-bottom:14px">Paste an Adobe Stock contributor profile link or contributor ID to track their downloads here.</p>
+  <form class="portform" id="portForm">
+   <div class="in">👤<input id="portInput" placeholder="https://stock.adobe.com/contributor/207193819  or  207193819" autocomplete="off">
+   <button type="button" class="paste" id="portPaste">Paste</button></div>
+   <button class="go" type="submit">Track Profile</button>
+  </form>
+  <div class="tracked" id="trackedList"></div>
+ </section>
+ <section class="profilehead" id="profileHead"></section>
+ <section class="toolbar" id="toolbar" style="display:none">
+  <div class="rescount"><b id="tbCount">0</b> Results</div>
+  <label class="tbsel">⇅ <select id="tbSort" aria-label="Sort results">
+   <option value="relevance">Default Results</option><option value="newest">Newest</option>
+   <option value="featured">Featured</option><option value="most_downloaded">Most Downloaded</option>
+   <option value="undiscovered">Undiscovered</option></select></label>
+  <label class="tbsel">⧩ <select id="tbType" aria-label="Content type">
+   <option value="all">All Types</option><option value="vector">Vector</option>
+   <option value="photo">Photo</option><option value="illustration">Illustration</option>
+   <option value="video">Video</option><option value="template">Template</option>
+   <option value="3d">3D</option></select></label>
+  <span class="spacer"></span>
+  <button type="button" id="selectAllBtn">◎ Select All</button>
+  <button type="button" id="exportBtn">⬇ Export CSV (0)</button>
  </section>
  <section class="grid" id="grid"></section>
  <div class="pager" id="pager" style="display:none">
@@ -844,6 +991,13 @@ body.dark .lbmedia{background:#16294f}
  <p id="payText"></p>
  <div class="payopts" id="payBody"></div>
 </div></div>
+<div class="overlay" id="ownerOverlay"><div class="modal ownermodal">
+ <button class="x" id="ownerX">✕</button>
+ <div class="crown" style="text-align:center">👑</div>
+ <h2>Owner Dashboard</h2>
+ <p style="text-align:center">Your account is <b>Pro — unlimited</b>. Manage users, plans and pending payments here.</p>
+ <div id="ownerBody">Loading…</div>
+</div></div>
 <div class="overlay" id="lightbox" role="dialog" aria-modal="true" aria-label="Asset preview"><div class="lb">
  <button class="x" id="lbX" aria-label="Close">✕</button>
  <div class="lbmedia" id="lbMedia"></div>
@@ -902,6 +1056,7 @@ $('pillnav').addEventListener('click',e=>{
  document.querySelectorAll('#pillnav button').forEach(x=>x.classList.remove('on'));
  b.classList.add('on');
  if(b.dataset.nav==='pro')proModal(b.dataset.feature);
+ else if(b.dataset.nav==='portfolio')openPortfolio();
  else if(b.dataset.nav==='tools')openModal('🛠','Contributor Tools',
    'Keyword helper, title checker and CSV export are coming soon. Search and saved items work today.','','OK',()=>{});
  else if(b.dataset.nav==='blog')openModal('✎','Blog',
@@ -1034,8 +1189,51 @@ $('recentRow').addEventListener('click',e=>{
  $('q').value=c.dataset.q;run(true);
 });
 
+let selected=new Set();
+function perfScore(a){return a.downloads>0?Math.max(1,Math.min(100,Math.round((+a.per_month||0)*4))):0}
+function perfClass(score){return score>=90?' perf-top':score>=70?' perf-high':score>=35?' perf-mid':''}
+function updateToolbar(){
+ const n=lastResults.length;
+ $('tbCount').textContent=fmt(n);
+ $('exportBtn').textContent='⬇ Export CSV ('+(selected.size||n)+')';
+ const all=n>0&&selected.size===n;
+ $('selectAllBtn').textContent=all?'◎ Deselect All':'◎ Select All';
+ $('selectAllBtn').classList.toggle('on',all);
+}
+function csvCell(v){const t=String(v==null?'':v);return /[",\n]/.test(t)?'"'+t.replace(/"/g,'""')+'"':t}
+function exportCSV(){
+ const idx=selected.size?[...selected].sort((a,b)=>a-b):lastResults.map((_,i)=>i);
+ if(!idx.length){showToast('No results');return}
+ const head=['title','downloads','per_month','performance','type','category','uploaded','contributor','country','keywords','adobe_url'];
+ const lines=[head.join(',')].concat(idx.map(i=>{const a=lastResults[i];return[
+  a.title,a.downloads,a.per_month,perfScore(a),a.type,a.category||'',a.uploaded||'',
+  a.contributor||'',a.country||'',kwList(a).join(', '),a.url||''].map(csvCell).join(',')}));
+ const blob=new Blob(['\ufeff'+lines.join('\n')],{type:'text/csv;charset=utf-8'});
+ const url=URL.createObjectURL(blob);const link=document.createElement('a');
+ link.href=url;link.download='stock-tracker-results.csv';document.body.appendChild(link);
+ link.click();link.remove();setTimeout(()=>URL.revokeObjectURL(url),1000);
+ showToast('CSV exported ('+idx.length+')');
+}
+$('exportBtn').onclick=exportCSV;
+$('selectAllBtn').onclick=()=>{
+ if(lastResults.length&&selected.size===lastResults.length)selected.clear();
+ else selected=new Set(lastResults.map((_,i)=>i));
+ document.querySelectorAll('#grid .selcheck').forEach(c=>{c.checked=selected.has(+c.dataset.sel)});
+ updateToolbar();
+};
+$('tbSort').addEventListener('change',()=>{$('sort').value=$('tbSort').value;if(searched)run(false)});
+$('tbType').addEventListener('change',()=>{
+ type=$('tbType').value;$('ctype').value=type;
+ document.querySelectorAll('.tab').forEach(x=>x.classList.toggle('on',x.dataset.t===type));
+ if(searched)run(false);
+});
+$('grid').addEventListener('change',e=>{
+ const c=e.target.closest('.selcheck');if(!c)return;
+ if(c.checked)selected.add(+c.dataset.sel);else selected.delete(+c.dataset.sel);
+ updateToolbar();
+});
 function emptyState(){
- $('stats').style.display='none';$('count').textContent='';
+ $('stats').style.display='none';$('count').textContent='';$('toolbar').style.display='none';selected.clear();
  $('grid').innerHTML='<div class="empty"><h3>What niche will you check today?</h3>'+
   '<p>Popular Searches:</p><div class="chips" style="justify-content:center;margin-top:14px">'+
   POPULAR.map(p=>'<button type="button" class="chip pop" data-q="'+p+'">'+p+'</button>').join('')+
@@ -1087,7 +1285,8 @@ function openLightbox(i){
  $('lbKw').innerHTML=kws.map(k=>'<span class="kwchip">'+esc(k)+'</span>').join('');
  $('lbLinks').innerHTML=
   (a.url?'<a class="go" href="'+esc(a.url)+'" target="_blank" rel="noopener">View on Adobe ↗</a>':'')+
-  (a.contributor_url?'<a class="ghost" href="'+esc(a.contributor_url)+'" target="_blank" rel="noopener">Contributor profile ›</a>':'');
+  (a.contributor_id?'<a class="ghost" href="/?contributor='+encodeURIComponent(a.contributor_id)+'" target="_blank" rel="noopener">Track contributor ›</a>':'')+
+  (a.contributor_url?'<a class="ghost" href="'+esc(a.contributor_url)+'" target="_blank" rel="noopener" title="Adobe profile">Adobe ↗</a>':'');
  $('lightbox').classList.add('show');
  document.body.style.overflow='hidden';
 }
@@ -1111,6 +1310,9 @@ $('grid').addEventListener('click',async e=>{
   showToast(await copyText(text)?'Copied':'Copy failed');
   return;
  }
+ const tall=e.target.closest('.titleall');
+ if(tall){const box=tall.closest('.titlebox');box.classList.toggle('open');
+  tall.textContent=box.classList.contains('open')?'Less':'All';return}
  const allb=e.target.closest('.allbtn');
  if(allb){const box=allb.closest('.kwbox');box.classList.toggle('open');
   allb.textContent=box.classList.contains('open')?'Less':'All';return}
@@ -1129,7 +1331,7 @@ function toggleSave(i,btn){
  let saved=savedList();
  if(isSaved(a)){saved=saved.filter(s=>!(s.title===a.title&&s.contributor===a.contributor));
   btn.classList.remove('on');btn.textContent='♡';}
- else{saved.unshift({title:a.title,contributor:a.contributor,contributor_url:a.contributor_url||'',downloads:a.downloads,
+ else{saved.unshift({title:a.title,contributor:a.contributor,contributor_id:a.contributor_id||'',contributor_url:a.contributor_url||'',downloads:a.downloads,
    per_month:a.per_month,uploaded:a.uploaded,type:a.type});
   btn.classList.add('on');btn.textContent='♥';}
  store.set('saved',saved);renderSaved();
@@ -1140,13 +1342,13 @@ function renderSaved(){
  if(!saved.length){box.innerHTML='<p style="color:var(--mut)">Nothing saved yet. Tap the heart on any result card.</p>';return}
  if(savedTab==='images'){
   box.innerHTML=saved.map(s=>'<div class="savedrow"><span><b>'+esc(s.title)+'</b><br><small>'+
-   (s.contributor_url?'<a href="'+esc(s.contributor_url)+'" target="_blank" rel="noopener">'+esc(s.contributor)+'</a>':esc(s.contributor))+
+   (s.contributor_id?'<a href="/?contributor='+encodeURIComponent(s.contributor_id)+'" target="_blank" rel="noopener">'+esc(s.contributor)+'</a>':esc(s.contributor))+
    ' · Uploaded: '+esc(s.uploaded)+' · '+esc(s.type)+'</small></span>'+
    '<b>'+fmt(s.downloads)+' downloads</b></div>').join('');
  }else{
-  const by={};saved.forEach(s=>{const k=s.contributor;by[k]=by[k]||{n:0,url:s.contributor_url||''};by[k].n++});
+  const by={};saved.forEach(s=>{const k=s.contributor;by[k]=by[k]||{n:0,id:s.contributor_id||''};by[k].n++});
   box.innerHTML=Object.entries(by).map(([name,v])=>'<div class="savedrow"><span><b>'+
-   (v.url?'<a href="'+esc(v.url)+'" target="_blank" rel="noopener">'+esc(name)+'</a>':esc(name))+
+   (v.id?'<a href="/?contributor='+encodeURIComponent(v.id)+'" target="_blank" rel="noopener">'+esc(name)+'</a>':esc(name))+
    '</b></span><small>'+v.n+' saved image'+(v.n>1?'s':'')+'</small></div>').join('');
  }
 }
@@ -1158,13 +1360,95 @@ $('savedTabs').addEventListener('click',e=>{
  b.classList.add('on');savedTab=b.dataset.st;renderSaved();
 });
 
-async function run(countUsage,keepPage){
+function extractContributorId(t){
+ t=String(t||'').trim();if(/^\d+$/.test(t))return t;
+ const m=t.match(/contributor\/(\d+)/i);return m?m[1]:'';
+}
+function extractAssetId(t){
+ t=String(t||'').trim();if(/^\d+$/.test(t))return t;
+ if(!/adobe\.com/i.test(t)||/contributor\/\d+/i.test(t))return'';
+ let m=t.match(/(?:asset_id|assetId|id)=(\d{5,})/);if(m)return m[1];
+ m=t.match(/\/(\d{5,})(?:[/?#]|$)/);return m?m[1]:'';
+}
+let currentMode={};
+function openPortfolio(){
+ const p=$('portfolioPanel');p.classList.add('show');renderTracked();
+ p.scrollIntoView({behavior:'smooth'});setTimeout(()=>$('portInput').focus(),300);
+}
+function trackedList(){return store.get('profiles',[])}
+function renderTracked(){
+ const list=trackedList();const box=$('trackedList');
+ box.innerHTML=list.length?'<span class="lab" style="color:var(--mut);font-weight:700">Tracked:</span>'+
+  list.map(x=>'<button type="button" class="chip" data-profile="'+esc(x.id)+'">👤 '+esc(x.name||x.id)+
+   (x.total?' · ⬇ '+fmt(x.total):'')+'</button>').join('')
+  :'<small style="color:var(--mut)">No tracked profiles yet.</small>';
+}
+$('trackedList').addEventListener('click',e=>{
+ const c=e.target.closest('[data-profile]');if(c)runProfile(c.dataset.profile,true);
+});
+$('portPaste').onclick=async()=>{
+ try{$('portInput').value=await navigator.clipboard.readText();$('portInput').focus()}
+ catch(e){$('portInput').focus()}
+};
+$('portForm').addEventListener('submit',e=>{
+ e.preventDefault();
+ const id=extractContributorId($('portInput').value);
+ if(!id){showToast('Paste a contributor link or ID');return}
+ runProfile(id,true);
+});
+function runProfile(id,countUsage){
+ $('portInput').value=id;
+ history.replaceState(null,'','/?contributor='+encodeURIComponent(id));
+ run(countUsage,false,{contributor:id});
+}
+function updateProfileHead(id){
+ const head=$('profileHead');
+ if(!id||!lastResults.length){head.classList.remove('show');head.innerHTML='';return}
+ const first=lastResults[0];
+ const total=lastResults.reduce((s,a)=>s+(+a.downloads||0),0);
+ const avg=Math.round(lastResults.reduce((s,a)=>s+(+a.per_month||0),0)/lastResults.length);
+ head.innerHTML='<h2>👤 '+esc(first.contributor||('Contributor '+id))+
+  (first.country?' <small style="font-size:15px;opacity:.85">'+esc(first.country)+'</small>':'')+'</h2>'+
+  '<div style="opacity:.85">Contributor ID '+esc(id)+' · '+
+  '<a style="color:#ffb27a;font-weight:700" href="https://stock.adobe.com/contributor/'+encodeURIComponent(id)+'" target="_blank" rel="noopener">Adobe profile ↗</a></div>'+
+  '<div class="pstats"><span><small>TOTAL DOWNLOADS (FETCHED)</small><b>⬇ '+fmt(total)+'</b></span>'+
+  '<span><small>ASSETS FETCHED</small><b>'+fmt(lastResults.length)+'</b></span>'+
+  '<span><small>AVG / MONTH</small><b>~'+fmt(avg)+'</b></span>'+
+  '<span><small>SORT BY</small><select id="profSort">'+
+  '<option value="downloads">Most Downloaded</option><option value="per_month">Per Month</option>'+
+  '<option value="newest">Newest</option></select></span></div>';
+ head.classList.add('show');
+ $('profSort').onchange=()=>{
+  const v=$('profSort').value;
+  lastResults.sort((a,b)=>v==='newest'
+   ?(new Date(b.uploaded)-new Date(a.uploaded))||(b.downloads-a.downloads)
+   :(+b[v]||0)-(+a[v]||0));
+  selected.clear();updateToolbar();renderCards();
+ };
+ let list=trackedList().filter(x=>x.id!==id);
+ list.unshift({id:id,name:first.contributor||'',country:first.country||'',total:total,assets:lastResults.length});
+ store.set('profiles',list.slice(0,20));renderTracked();
+}
+async function run(countUsage,keepPage,override){
  const q=$('q').value.trim();
- if(countUsage)pushRecent(q);
+ const keepMode=(!override&&currentMode.contributor&&!q)?currentMode:null;
+ currentMode=override||keepMode||{};
+ if(!override&&!keepMode){
+  const cid=/contributor\/\d+/i.test(q)?extractContributorId(q):'';
+  const aid=cid?'':extractAssetId(q);
+  if(cid)currentMode={contributor:cid};
+  else if(aid)currentMode={asset:aid};
+ }
+ if(countUsage&&!currentMode.contributor&&!currentMode.asset){pushRecent(q);
+  if(location.search)history.replaceState(null,'','/')}
  if(!keepPage)page=1;
  searched=true;
  const t0=performance.now();
- const params=new URLSearchParams({q:q,type:type,sort:$('sort').value,ai:ai,count:countUsage?'1':'0',page:page});
+ const params=new URLSearchParams({q:(currentMode.contributor||currentMode.asset)?'':q,
+  type:type,sort:currentMode.contributor?'most_downloaded':$('sort').value,ai:ai,
+  count:countUsage?'1':'0',page:page});
+ if(currentMode.contributor)params.set('contributor',currentMode.contributor);
+ if(currentMode.asset)params.set('asset',currentMode.asset);
  const r=await fetch('/api/search?'+params.toString());
  const d=await r.json();const secs=((performance.now()-t0)/1000).toFixed(2);
  if(r.status===429){
@@ -1179,6 +1463,10 @@ async function run(countUsage,keepPage){
  if(d.usage&&me){if(me.user){me.user.searches_used_today=d.usage.used;me.user.search_limit=d.usage.limit}
   else{me.guest.used=d.usage.used;me.guest.limit=d.usage.limit}}
  lastResults=d.results;page=d.page||page;hasNext=!!d.has_next;
+ selected.clear();
+ $('toolbar').style.display=d.results.length?'flex':'none';
+ $('tbSort').value=$('sort').value;$('tbType').value=type;
+ updateToolbar();
  $('pager').style.display=(d.results.length||page>1)?'flex':'none';
  $('pageInfo').textContent='Page '+page;
  $('prevPage').disabled=page<=1;
@@ -1194,7 +1482,12 @@ async function run(countUsage,keepPage){
  $('sTop').textContent=fmt(top);
  $('sAvg').textContent=fmt(avg);
  $('sComp').textContent=d.results.length>12?'High':d.results.length>5?'Medium':'Low';
- $('grid').innerHTML=d.results.length?d.results.map((a,i)=>{
+ updateProfileHead(currentMode.contributor||'');
+ renderCards();
+ if(currentMode.asset&&d.results.length)openLightbox(0);
+}
+function renderCards(){
+ $('grid').innerHTML=lastResults.length?lastResults.map((a,i)=>{
   const on=isSaved(a);
   const thumb=a.thumbnailUrl||a.thumbnail||'';
   const isVid=a.type==='video'||/\.(mp4|webm|mov|m4v)(\?|#|$)/i.test(a.previewUrl||thumb);
@@ -1213,7 +1506,7 @@ async function run(countUsage,keepPage){
   }
   const title='<button type="button" data-lightbox="'+i+'" title="Click to enlarge">'+esc(a.title)+'</button>';
   const kws=kwList(a);
-  const score=a.downloads>0?Math.max(1,Math.min(100,Math.round((+a.per_month||0)*4))):0;
+  const score=perfScore(a);
   const up=new Date(a.uploaded);
   let ago='';
   if(!isNaN(up)){const days=Math.floor((Date.now()-up.getTime())/86400000);
@@ -1224,22 +1517,26 @@ async function run(countUsage,keepPage){
   const dateTxt=String(a.uploaded||'').replace(/^0/,'');
   const contribInner='<span class="person">👤</span><span class="cname">'+esc(a.contributor)+'</span>'+
    (a.country?'<span class="country">'+esc(a.country)+'</span>':'')+'<span class="arrow">›</span>';
-  const contribBar=a.contributor_url?'<a class="contribbar" href="'+esc(a.contributor_url)+'" target="_blank" rel="noopener" title="View contributor profile">'+contribInner+'</a>'
-   :'<div class="contribbar">'+contribInner+'</div>';
+  const contribBar='<div class="contribbar">'+
+   (a.contributor_id?'<a class="cmain" href="/?contributor='+encodeURIComponent(a.contributor_id)+'" target="_blank" rel="noopener" title="Track this contributor">'+contribInner+'</a>'
+    :'<span class="cmain">'+contribInner+'</span>')+
+   (a.contributor_url?'<a class="cext" href="'+esc(a.contributor_url)+'" target="_blank" rel="noopener" title="Adobe profile" aria-label="Adobe profile">↗</a>':'')+'</div>';
   const kwChips=kws.map((k,ki)=>'<span class="kwchip'+(ki>=5?' extra':'')+'" title="'+esc(k)+'">'+esc(k)+'</span>').join('');
   const thumbBtns='<div class="thumbbtns">'+
    '<button type="button" class="iconbtn" data-expand="'+i+'" title="Expand" aria-label="Expand">⛶</button>'+
    '<button type="button" class="iconbtn" data-i="'+i+'" data-copy="title" title="Copy title" aria-label="Copy title">⧉</button>'+
    (a.url?'<a class="iconbtn" href="'+esc(a.url)+'" target="_blank" rel="noopener" title="View on Adobe" aria-label="View on Adobe">↗</a>':'')+'</div>';
   return '<article class="card"><div class="thumb">'+media+
+   '<input type="checkbox" class="selcheck" data-sel="'+i+'" aria-label="Select asset">'+
    (a.ai?'<span class="ai">● AI</span>':'')+
    '<button type="button" class="heart'+(on?' on':'')+'" data-i="'+i+'" title="Save">'+(on?'♥':'♡')+'</button>'+thumbBtns+'</div>'+
    '<div class="body">'+
-   '<div class="titlebox"><h3>'+title+'</h3>'+
-   '<button type="button" class="copyicon" data-i="'+i+'" data-copy="title" title="Copy title" aria-label="Copy title">⧉</button></div>'+
+   '<div class="titlebox"><h3>'+title+'</h3><span class="titleacts">'+
+   '<button type="button" class="titleall">All</button>'+
+   '<button type="button" class="copyicon" data-i="'+i+'" data-copy="title" title="Copy title" aria-label="Copy title">⧉</button></span></div>'+
    '<div class="statboxes">'+
    '<div class="dlbox"><small>DOWNLOADS</small><span class="sicon">⬇</span><div class="big">'+fmt(a.downloads)+'</div></div>'+
-   '<div class="perfbox"><small>PERFORMANCE</small><span class="sicon">⚡</span><div class="big">'+score+'/100 <span>~'+fmt(a.per_month)+'D/M</span></div></div></div>'+
+   '<div class="perfbox'+perfClass(score)+'"><small>PERFORMANCE</small><span class="sicon">⚡</span><div class="big">'+score+'/100 <span>~'+fmt(a.per_month)+'D/M</span></div></div></div>'+
    '<div class="chiprow">'+(a.category?'<span class="mchip" title="'+esc(a.category)+'">'+esc(a.category)+'</span>':'')+
    '<span class="mchip typechip">'+esc(a.type)+'</span>'+
    '<span class="mchip datechip">📅 '+esc(dateTxt)+esc(ago)+'</span></div>'+
@@ -1288,8 +1585,63 @@ $('aiRadios').addEventListener('click',e=>{
  if(searched)run(false);
 });
 let authMode='signup';
+function ownerRow(u){
+ const acts=u.owner?'<span class="obadge">Owner · Unlimited</span>':
+  '<div class="oacts">'+
+  ['free','starter','pro'].map(pl=>'<button type="button" data-oact="set_plan" data-plan="'+pl+'" data-email="'+esc(u.email)+'">'+pl.charAt(0).toUpperCase()+pl.slice(1)+'</button>').join('')+
+  (u.pending_plan?'<button type="button" class="approve" data-oact="approve_pending" data-email="'+esc(u.email)+'">✓ Approve '+esc(u.pending_plan)+'</button>':'')+
+  (u.disabled?'<button type="button" data-oact="enable" data-email="'+esc(u.email)+'">Enable</button>'
+             :'<button type="button" data-oact="disable" data-email="'+esc(u.email)+'">Disable</button>')+
+  '</div>';
+ return '<tr><td><b>'+esc(u.email)+'</b>'+(u.disabled?' <span class="obadge off">Disabled</span>':'')+'</td>'+
+  '<td><span class="obadge">'+esc(u.plan)+'</span>'+(u.plan_expires?'<br><small>till '+esc(String(u.plan_expires).slice(0,10))+'</small>':'')+'</td>'+
+  '<td>'+(u.pending_plan?'<span class="obadge pending">'+esc(u.pending_plan)+'</span>':'—')+'</td>'+
+  '<td>'+fmt(u.searches_used_today)+'</td>'+
+  '<td>'+esc(String(u.created_at||'—').slice(0,10))+'</td><td>'+acts+'</td></tr>';
+}
+async function openOwner(){
+ $('ownerOverlay').classList.add('show');
+ $('ownerBody').textContent='Loading…';
+ try{
+  const r=await fetch('/api/owner/users');const d=await r.json();
+  if(!r.ok)throw new Error(d.error||'Could not load users');
+  const c=d.counts||{};
+  const pending=(d.users||[]).filter(u=>u.pending_plan);
+  $('ownerBody').innerHTML=
+   '<div class="ostats">'+
+   '<div class="ostat"><small>Total users</small><b>'+fmt(d.total)+'</b></div>'+
+   '<div class="ostat"><small>Free</small><b>'+fmt(c.free)+'</b></div>'+
+   '<div class="ostat"><small>Starter</small><b>'+fmt(c.starter)+'</b></div>'+
+   '<div class="ostat"><small>Pro</small><b>'+fmt(c.pro)+'</b></div>'+
+   '<div class="ostat"><small>Pending payments</small><b>'+fmt(pending.length)+'</b></div>'+
+   '<div class="ostat"><small>Disabled</small><b>'+fmt(c.disabled)+'</b></div></div>'+
+   (pending.length?'<div class="opending"><b>⏳ Pending payments:</b> '+
+     pending.map(u=>esc(u.email)+' → <b style="text-transform:capitalize">'+esc(u.pending_plan)+'</b>').join(' · ')+
+     '<br><small>Approve only after checking the bank/PayPal receipt.</small></div>':'')+
+   '<div class="otablewrap"><table class="otable"><thead><tr><th>Email</th><th>Plan</th><th>Pending</th><th>Searches today</th><th>Created</th><th>Actions</th></tr></thead><tbody>'+
+   (d.users||[]).map(ownerRow).join('')+'</tbody></table></div>'+
+   '<p style="margin-top:12px"><small>Setting Starter/Pro gives 30 days. Free removes the paid plan.</small></p>';
+ }catch(e){$('ownerBody').textContent=e.message}
+}
+$('ownerBtn').onclick=openOwner;
+$('ownerX').onclick=()=>$('ownerOverlay').classList.remove('show');
+$('ownerOverlay').addEventListener('click',async e=>{
+ if(e.target.id==='ownerOverlay'){e.target.classList.remove('show');return}
+ const b=e.target.closest('[data-oact]');if(!b)return;
+ b.disabled=true;
+ try{
+  const r=await fetch('/api/owner/update',{method:'POST',
+   headers:{'Content-Type':'application/json'},
+   body:JSON.stringify({email:b.dataset.email,action:b.dataset.oact,plan:b.dataset.plan||''})});
+  const d=await r.json();
+  if(!r.ok)throw new Error(d.error||'Update failed');
+  showToast('Updated '+b.dataset.email);
+  await openOwner();await fetchMe();
+ }catch(err){showToast(err.message);b.disabled=false}
+});
 function renderAuth(){
  const area=$('authArea');const u=me&&me.user;
+ $('ownerBtn').style.display=(u&&u.owner)?'':'none';
  if(u){
   area.innerHTML='<span class="userchip">'+esc(u.email)+
    '<span class="planchip">'+esc(u.plan)+'</span>'+
@@ -1383,7 +1735,14 @@ window.onGoogleLibraryLoad=initGoogle;
 let googleTries=0;
 const googleTimer=setInterval(()=>{initGoogle();
  if(googleReady||++googleTries>40||!ST_GOOGLE_ID)clearInterval(googleTimer)},250);
-renderRecent();renderSaved();emptyState();fetchMe();
+renderRecent();renderSaved();emptyState();fetchMe();renderTracked();
+(function(){
+ const u=new URLSearchParams(location.search);
+ const cid=extractContributorId(u.get('contributor')||'');
+ const aid=extractAssetId(u.get('asset')||'');
+ if(cid){$('portfolioPanel').classList.add('show');runProfile(cid,true)}
+ else if(aid){$('q').value=aid;run(true,false,{asset:aid})}
+})();
 </script></body></html>"""
 
 def legal_page(title, sections):
@@ -1544,6 +1903,8 @@ class H(BaseHTTPRequestHandler):
             self._json(200, {"user": public_user(user),
                              "guest": {"used": self.guest_usage(), "limit": PLAN_LIMITS["guest"]},
                              "live": bool(APIFY_TOKEN)})
+        elif u.path == "/api/owner/users":
+            self._owner_users()
         elif u.path == "/api/search":
             self._search(qs)
         elif u.path == "/api/preview":
@@ -1602,6 +1963,8 @@ class H(BaseHTTPRequestHandler):
         count = qs.get("count", ["1"])[0] != "0"
         user = self.current_user()
         headers = []
+        if user and is_disabled(user):
+            return self._json(403, {"error": "This account has been disabled. Contact support."})
         if user:
             plan = effective_plan(user)
             used, limit = usage_of(user), PLAN_LIMITS[plan]
@@ -1632,11 +1995,17 @@ class H(BaseHTTPRequestHandler):
         except (TypeError, ValueError):
             page = 1
         page = max(1, min(MAX_PAGE, page))
+        contributor = extract_contributor_id(qs.get("contributor", [""])[0])
+        asset = extract_asset_id(qs.get("asset", [""])[0])
         results, source, err = search(
             qs.get("q", [""])[0], qs.get("type", ["all"])[0],
-            qs.get("sort", ["relevance"])[0], qs.get("ai", ["all"])[0], page=page)
+            qs.get("sort", ["relevance"])[0], qs.get("ai", ["all"])[0], page=page,
+            contributor=contributor, asset=asset)
         page_results, has_next = _paginate(results, page)
+        if asset:
+            page_results, has_next = results[:1], False
         self._json(200, {"source": source, "error": err, "results": page_results,
+                         "contributor": contributor, "asset": asset,
                          "page": page, "per_page": PER_PAGE, "has_next": has_next,
                          "usage": {"used": used, "limit": limit, "plan": plan}}, headers)
 
@@ -1650,9 +2019,84 @@ class H(BaseHTTPRequestHandler):
             return self._auth(u.path, body)
         if u.path == "/api/auth/google":
             return self._auth_google(body)
+        if u.path == "/api/owner/update":
+            return self._owner_update(body)
         if u.path == "/api/plan/select":
             return self._plan_select(body)
         self._send(404, "Not found", "text/plain")
+
+    def _require_owner(self):
+        user = self.current_user()
+        if not user or user.get("email", "").lower() != OWNER_EMAIL:
+            self._json(403, {"error": "Owner access only."})
+            return None
+        return user
+
+    def _owner_users(self):
+        if not self._require_owner():
+            return
+        try:
+            rows = users_list()
+        except Exception as e:
+            return self._json(500, {"error": f"Could not load users: {e}"})
+        users, counts = [], {"free": 0, "starter": 0, "pro": 0, "disabled": 0}
+        for u in rows:
+            if not isinstance(u, dict) or not u.get("email"):
+                continue
+            plan = effective_plan(u)
+            counts[plan] = counts.get(plan, 0) + 1
+            if is_disabled(u):
+                counts["disabled"] += 1
+            users.append({"email": u["email"], "plan": plan,
+                          "plan_expires": u.get("plan_expires"),
+                          "pending_plan": u.get("pending_plan"),
+                          "searches_used_today": usage_of(u),
+                          "created_at": u.get("created_at"),
+                          "disabled": is_disabled(u),
+                          "owner": u["email"].lower() == OWNER_EMAIL})
+        users.sort(key=lambda x: (not x["owner"], x["email"]))
+        self._json(200, {"ok": True, "total": len(users), "counts": counts,
+                         "pending": [x for x in users if x["pending_plan"]],
+                         "users": users})
+
+    def _owner_update(self, body):
+        if not self._require_owner():
+            return
+        email = str(body.get("email") or "").strip().lower()
+        action = str(body.get("action") or "").strip()
+        if not email or action not in ("set_plan", "approve_pending", "disable", "enable"):
+            return self._json(400, {"error": "Unknown owner action."})
+        if email == OWNER_EMAIL:
+            return self._json(400, {"error": "Owner account is always Pro unlimited."})
+        try:
+            target = user_get(email)
+        except Exception as e:
+            return self._json(500, {"error": f"Account storage error: {e}"})
+        if not target:
+            return self._json(404, {"error": "User not found."})
+        expires = (datetime.now(timezone.utc) + timedelta(days=30)).isoformat()
+        if action == "set_plan":
+            plan = str(body.get("plan") or "").lower()
+            if plan not in ("free", "starter", "pro"):
+                return self._json(400, {"error": "Unknown plan."})
+            fields = {"plan": plan, "pending_plan": None,
+                      "plan_expires": None if plan == "free" else expires}
+        elif action == "approve_pending":
+            plan = str(target.get("pending_plan") or "").lower()
+            if plan not in ("starter", "pro"):
+                return self._json(400, {"error": "No pending paid plan for this user."})
+            fields = {"plan": plan, "pending_plan": None, "plan_expires": expires}
+        elif action == "disable":
+            fields = {"disabled": True}
+        else:
+            fields = {"disabled": False}
+        try:
+            updated = user_update(email, fields)
+        except Exception as e:
+            return self._json(500, {"error": f"Could not update user: {e}"})
+        if not updated:
+            return self._json(404, {"error": "User not found."})
+        self._json(200, {"ok": True, "user": public_user(updated)})
 
     def _auth(self, path, body):
         email = str(body.get("email") or "").strip().lower()
@@ -1671,7 +2115,7 @@ class H(BaseHTTPRequestHandler):
             user = {"email": email, "password_hash": hash_password(pw),
                     "plan": "pro" if email == OWNER_EMAIL else "free",
                     "plan_expires": None, "pending_plan": None,
-                    "searches_date": _today(), "searches_count": 0,
+                    "searches_date": _today(), "searches_count": 0, "disabled": False,
                     "created_at": datetime.now(timezone.utc).isoformat()}
             try:
                 user_create(user)
@@ -1684,6 +2128,8 @@ class H(BaseHTTPRequestHandler):
             return self._json(401, {"error": "This account uses Login with Google."})
         if not existing or not verify_password(pw, existing.get("password_hash") or ""):
             return self._json(401, {"error": "Wrong email or password."})
+        if is_disabled(existing):
+            return self._json(403, {"error": "This account has been disabled. Contact support."})
         if email == OWNER_EMAIL and effective_plan(existing) != "pro":
             existing = user_update(email, {"plan": "pro"}) or existing
         return self._json(200, {"ok": True, "user": public_user(existing)},
@@ -1709,13 +2155,15 @@ class H(BaseHTTPRequestHandler):
                         "auth_provider": "google",
                         "plan": "pro" if email == OWNER_EMAIL else "free",
                         "plan_expires": None, "pending_plan": None,
-                        "searches_date": _today(), "searches_count": 0,
+                        "searches_date": _today(), "searches_count": 0, "disabled": False,
                         "created_at": datetime.now(timezone.utc).isoformat()}
             try:
                 user_create(existing)
             except Exception as e:
                 return self._json(500, {"error": f"Could not create account: {e}"})
             created = True
+        elif is_disabled(existing):
+            return self._json(403, {"error": "This account has been disabled. Contact support."})
         elif email == OWNER_EMAIL and effective_plan(existing) != "pro":
             existing = user_update(email, {"plan": "pro"}) or existing
         return self._json(200, {"ok": True, "created": created,
@@ -1726,6 +2174,8 @@ class H(BaseHTTPRequestHandler):
         user = self.current_user()
         if not user:
             return self._json(401, {"error": "Please sign up or log in first."})
+        if is_disabled(user):
+            return self._json(403, {"error": "This account has been disabled. Contact support."})
         plan = str(body.get("plan") or "").lower()
         billing = "annual" if str(body.get("billing") or "") == "annual" else "monthly"
         if plan not in ("free", "starter", "pro"):
