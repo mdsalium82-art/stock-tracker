@@ -3,14 +3,175 @@
 Python stdlib only. Set APIFY_TOKEN (and optionally APIFY_ACTOR_ID) in the
 server environment to switch /api/search to live Apify Adobe Stock data.
 Never put the token in code or GitHub."""
-import json, os, urllib.request
-from datetime import datetime
+import base64, hashlib, hmac, json, os, re, secrets, threading, time
+import urllib.error, urllib.parse, urllib.request
+from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 
 PORT = int(os.environ.get("PORT", "8000"))
 APIFY_TOKEN = os.environ.get("APIFY_TOKEN", "").strip()
 APIFY_ACTOR_ID = os.environ.get("APIFY_ACTOR_ID", "quarra~adobe-stock-scraper").strip()
+SUPABASE_URL = os.environ.get("SUPABASE_URL", "").strip().rstrip("/")
+SUPABASE_SERVICE_KEY = os.environ.get("SUPABASE_SERVICE_KEY", "").strip()
+AUTH_SECRET = os.environ.get("AUTH_SECRET", "dev-only-change-me").encode()
+OWNER_EMAIL = os.environ.get("OWNER_EMAIL", "mdsalium82@gmail.com").strip().lower()
+UPI_ID = os.environ.get("UPI_ID", "").strip()
+PAYPAL_EMAIL = os.environ.get("PAYPAL_EMAIL", "mdsalium82@gmail.com").strip()
+USERS_FILE = os.environ.get("USERS_FILE", os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "users.json"))
+PLAN_LIMITS = {"guest": 2, "free": 2, "starter": 20, "pro": None}  # None = unlimited
+PLAN_PRICES = {  # monthly / annual
+    "starter": {"usd": 4, "inr": 350, "usd_annual": 40, "inr_annual": 3500},
+    "pro": {"usd": 8, "inr": 700, "usd_annual": 80, "inr_annual": 7000},
+}
+_lock = threading.Lock()
+
+def _today():
+    return datetime.now(timezone.utc).date().isoformat()
+
+# ---- passwords (salted PBKDF2) ----
+def hash_password(pw):
+    salt = secrets.token_bytes(16)
+    dk = hashlib.pbkdf2_hmac("sha256", pw.encode(), salt, 200_000)
+    return f"pbkdf2$200000${base64.b64encode(salt).decode()}${base64.b64encode(dk).decode()}"
+
+def verify_password(pw, stored):
+    try:
+        _, iters, salt_b64, dk_b64 = stored.split("$")
+        dk = hashlib.pbkdf2_hmac("sha256", pw.encode(),
+                                 base64.b64decode(salt_b64), int(iters))
+        return hmac.compare_digest(dk, base64.b64decode(dk_b64))
+    except Exception:
+        return False
+
+# ---- signed tokens (session + guest usage cookie) ----
+def _b64e(b): return base64.urlsafe_b64encode(b).decode().rstrip("=")
+def _b64d(t): return base64.urlsafe_b64decode(t + "=" * (-len(t) % 4))
+
+def make_token(payload):
+    body = _b64e(json.dumps(payload).encode())
+    sig = _b64e(hmac.new(AUTH_SECRET, body.encode(), hashlib.sha256).digest())
+    return f"{body}.{sig}"
+
+def read_token(token):
+    try:
+        body, sig = token.split(".", 1)
+        want = _b64e(hmac.new(AUTH_SECRET, body.encode(), hashlib.sha256).digest())
+        if not hmac.compare_digest(sig, want):
+            return None
+        data = json.loads(_b64d(body))
+        if data.get("exp", 0) and data["exp"] < time.time():
+            return None
+        return data
+    except Exception:
+        return None
+
+# ---- user store: Supabase REST if configured, else local JSON ----
+def _sb(method, path, body=None):
+    req = urllib.request.Request(
+        SUPABASE_URL + "/rest/v1/" + path,
+        data=json.dumps(body).encode() if body is not None else None,
+        method=method,
+        headers={"apikey": SUPABASE_SERVICE_KEY,
+                 "Authorization": "Bearer " + SUPABASE_SERVICE_KEY,
+                 "Content-Type": "application/json",
+                 "Prefer": "return=representation"})
+    with urllib.request.urlopen(req, timeout=20) as r:
+        raw = r.read().decode("utf-8", "replace")
+        return json.loads(raw) if raw else []
+
+def _local_load():
+    try:
+        with open(USERS_FILE, encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+def _local_save(users):
+    tmp = USERS_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(users, f)
+    os.replace(tmp, USERS_FILE)
+
+def user_get(email):
+    email = email.lower()
+    if SUPABASE_URL and SUPABASE_SERVICE_KEY:
+        rows = _sb("GET", "stock_users?email=eq." + urllib.parse.quote(email) + "&select=*")
+        return rows[0] if rows else None
+    with _lock:
+        return _local_load().get(email)
+
+def user_create(user):
+    if SUPABASE_URL and SUPABASE_SERVICE_KEY:
+        _sb("POST", "stock_users", user)
+    else:
+        with _lock:
+            users = _local_load(); users[user["email"]] = user; _local_save(users)
+    return user
+
+def user_update(email, fields):
+    email = email.lower()
+    if SUPABASE_URL and SUPABASE_SERVICE_KEY:
+        rows = _sb("PATCH", "stock_users?email=eq." + urllib.parse.quote(email), fields)
+        return rows[0] if rows else None
+    with _lock:
+        users = _local_load()
+        if email not in users:
+            return None
+        users[email].update(fields); _local_save(users)
+        return users[email]
+
+def effective_plan(user):
+    if not user:
+        return "guest"
+    if user.get("email", "").lower() == OWNER_EMAIL:
+        return "pro"
+    plan = (user.get("plan") or "free").lower()
+    exp = user.get("plan_expires")
+    if plan in ("starter", "pro") and exp:
+        try:
+            if datetime.fromisoformat(str(exp).replace("Z", "+00:00")) < datetime.now(timezone.utc):
+                return "free"
+        except Exception:
+            pass
+    return plan if plan in PLAN_LIMITS else "free"
+
+def usage_of(user):
+    if not user:
+        return 0
+    return int(user.get("searches_count") or 0) if user.get("searches_date") == _today() else 0
+
+def public_user(user):
+    if not user:
+        return None
+    plan = effective_plan(user)
+    return {"email": user["email"], "plan": plan,
+            "plan_expires": user.get("plan_expires"),
+            "pending_plan": user.get("pending_plan"),
+            "searches_used_today": usage_of(user),
+            "search_limit": PLAN_LIMITS[plan],
+            "owner": user["email"].lower() == OWNER_EMAIL}
+
+def checkout_info(plan, billing, email):
+    pr = PLAN_PRICES[plan]
+    annual = billing == "annual"
+    usd = pr["usd_annual"] if annual else pr["usd"]
+    inr = pr["inr_annual"] if annual else pr["inr"]
+    label = f"Stock Tracker {plan.title()} ({'1 year' if annual else '1 month'})"
+    paypal = ("https://www.paypal.com/cgi-bin/webscr?cmd=_xclick&business="
+              + urllib.parse.quote(PAYPAL_EMAIL)
+              + "&item_name=" + urllib.parse.quote(label)
+              + f"&amount={usd}&currency_code=USD")
+    upi_link = ""
+    if UPI_ID:
+        upi_link = ("upi://pay?pa=" + urllib.parse.quote(UPI_ID)
+                    + "&pn=" + urllib.parse.quote("Stock Tracker")
+                    + f"&am={inr}&cu=INR&tn=" + urllib.parse.quote(label))
+    return {"plan": plan, "billing": billing, "usd": usd, "inr": inr,
+            "paypal_url": paypal, "upi_id": UPI_ID, "upi_link": upi_link,
+            "message": "Plan activates after payment confirmation. "
+                       "After paying, your plan will be switched on once the payment is confirmed."}
 
 # ---- Sample data (clearly labeled in UI; NOT live Adobe Stock data) ----
 # type: vector|photo|illustration|video|template|3d ; icon: svg/emoji key
@@ -84,33 +245,120 @@ def _filter_sort(items, q, typ, sort, ai):
 def sample_search(q, typ, sort="relevance", ai="all"):
     return _filter_sort(SAMPLE, q, typ, sort, ai)
 
+def _num(v):
+    if isinstance(v, (int, float)):
+        return int(v)
+    t = str(v or "").strip().lower().replace(",", "")
+    mult = 1
+    if t.endswith("k"): mult, t = 1000, t[:-1]
+    elif t.endswith("m"): mult, t = 1000000, t[:-1]
+    try:
+        return int(float(t) * mult)
+    except Exception:
+        return 0
+
+def _first(it, names, default=""):
+    for n in names:
+        v = it.get(n)
+        if v not in (None, "", [], {}):
+            return v
+    return default
+
+def _norm_type(v):
+    t = str(v or "vector").strip().lower()
+    return {"vectors": "vector", "photos": "photo", "images": "photo",
+            "illustrations": "illustration", "videos": "video",
+            "templates": "template", "3d render": "3d", "3d renders": "3d"}.get(t, t)
+
+def _norm_date(v):
+    """Return (display '12 Nov 2025', datetime or None)."""
+    if isinstance(v, (int, float)) and v > 0:  # epoch seconds/ms
+        ts = v / 1000 if v > 1e11 else v
+        d = datetime.fromtimestamp(ts, timezone.utc).replace(tzinfo=None)
+        return d.strftime("%d %b %Y"), d
+    t = str(v or "").strip()
+    for fmt in ("%Y-%m-%dT%H:%M:%S.%fZ", "%Y-%m-%dT%H:%M:%SZ", "%Y-%m-%dT%H:%M:%S",
+                "%Y-%m-%d", "%d %b %Y", "%b %d, %Y", "%d/%m/%Y", "%m/%d/%Y"):
+        try:
+            d = datetime.strptime(t[:len(fmt) + 6] if "T" in fmt else t, fmt)
+            return d.strftime("%d %b %Y"), d
+        except Exception:
+            continue
+    try:
+        d = datetime.fromisoformat(t.replace("Z", "+00:00")).replace(tzinfo=None)
+        return d.strftime("%d %b %Y"), d
+    except Exception:
+        return (t or "—"), None
+
+def _normalize_item(it):
+    if not isinstance(it, dict):
+        return None
+    downloads = _num(_first(it, ["downloads", "downloadCount", "totalDownloads",
+                                  "downloadsCount", "download_count"], 0))
+    uploaded, up_dt = _norm_date(_first(
+        it, ["uploadDate", "uploaded", "dateUploaded", "upload_date",
+             "createdAt", "created_at", "date"], ""))
+    per_month = _num(_first(it, ["perMonth", "downloadsPerMonth", "per_month",
+                                  "monthlyDownloads", "performancePerMonth"], 0))
+    if not per_month and downloads and up_dt:
+        months = max((datetime.now() - up_dt).days / 30.44, 1)
+        per_month = round(downloads / months)
+    contributor = _first(it, ["contributor", "author", "creator", "artist",
+                               "contributorName", "authorName"], "—")
+    if isinstance(contributor, dict):
+        contributor = contributor.get("name") or contributor.get("username") or "—"
+    thumb = _first(it, ["thumbnail", "imageUrl", "thumbnailUrl", "previewUrl",
+                         "image", "preview", "url"], "")
+    if isinstance(thumb, dict):
+        thumb = thumb.get("url") or thumb.get("src") or ""
+    kw = _first(it, ["keywords", "tags"], "")
+    if isinstance(kw, list):
+        kw = " ".join(str(x.get("name", x)) if isinstance(x, dict) else str(x) for x in kw)
+    ai_val = _first(it, ["isAI", "ai", "isGenerativeAI", "generativeAI",
+                          "is_ai", "aiGenerated"], False)
+    return dict(
+        title=str(_first(it, ["title", "name", "caption"], "Untitled")),
+        type=_norm_type(_first(it, ["contentType", "type", "assetType",
+                                     "mediaType", "content_type"], "vector")),
+        downloads=downloads, per_month=per_month,
+        contributor=str(contributor), uploaded=uploaded,
+        icon="idcard", keywords=str(kw),
+        ai=ai_val is True or str(ai_val).lower() in ("true", "yes", "1", "ai"),
+        featured=bool(_first(it, ["featured", "isFeatured"], False)),
+        thumbnail=str(thumb) if str(thumb).startswith("http") else "")
+
 def apify_search(q, typ, sort="relevance", ai="all"):
-    """Live route (used only when APIFY_TOKEN is set). Actor input/output
-    fields differ per actor — normalize defensively; verify on first run."""
-    url = (f"https://api.apify.com/v2/acts/{APIFY_ACTOR_ID}"
-           f"/run-sync-get-dataset-items?token={APIFY_TOKEN}&timeout=120")
-    payload = {"search": q or "id card icon", "keyword": q or "id card icon",
-               "maxItems": 60, "maxResults": 60, "sort": sort}
-    req = urllib.request.Request(url, data=json.dumps(payload).encode(),
-                                 headers={"Content-Type": "application/json"})
-    with urllib.request.urlopen(req, timeout=130) as r:
-        items = json.loads(r.read().decode("utf-8", "replace"))
-    out = []
-    for it in items if isinstance(items, list) else []:
-        t = str(it.get("contentType") or it.get("type") or "vector").lower()
-        t = {"vectors": "vector", "photos": "photo", "illustrations": "illustration",
-             "videos": "video", "templates": "template"}.get(t, t)
-        dl = it.get("downloads") or it.get("downloadCount") or 0
-        out.append(dict(
-            title=it.get("title") or it.get("name") or "Untitled", type=t,
-            downloads=int(dl) if str(dl).isdigit() else 0,
-            per_month=it.get("perMonth") or it.get("downloadsPerMonth") or 0,
-            contributor=it.get("contributor") or it.get("author") or "—",
-            uploaded=it.get("uploadDate") or it.get("uploaded") or "—",
-            icon="idcard", keywords=it.get("keywords") or "",
-            ai=bool(it.get("isAI") or it.get("ai")),
-            featured=bool(it.get("featured")),
-            thumbnail=it.get("thumbnail") or it.get("imageUrl") or ""))
+    """Live route (only when APIFY_TOKEN is set). Actor input field names
+    differ per actor, so try common payloads; normalize output defensively."""
+    url = (f"https://api.apify.com/v2/acts/{urllib.parse.quote(APIFY_ACTOR_ID, safe='~')}"
+           f"/run-sync-get-dataset-items?token={urllib.parse.quote(APIFY_TOKEN)}&timeout=120")
+    kw = q or "id card icon"
+    base = {"maxItems": 60, "maxResults": 60, "limit": 60}
+    payloads = [
+        dict(base, search=kw, keyword=kw, query=kw, searchQuery=kw, keywords=kw,
+             sort=sort, contentType=typ, type=typ),
+        dict(base, keyword=kw),
+        dict(base, search=kw),
+        dict(base, query=kw),
+        {"searchTerms": [kw], "maxItems": 60},
+    ]
+    items, last_err = None, None
+    for payload in payloads:
+        try:
+            req = urllib.request.Request(url, data=json.dumps(payload).encode(),
+                                         headers={"Content-Type": "application/json"})
+            with urllib.request.urlopen(req, timeout=130) as r:
+                items = json.loads(r.read().decode("utf-8", "replace"))
+            break
+        except urllib.error.HTTPError as e:
+            last_err = e
+            if e.code not in (400, 422):  # auth/rate errors: retrying won't help
+                raise
+    if items is None:
+        raise last_err or RuntimeError("Apify returned no data")
+    if isinstance(items, dict):  # some actors wrap results
+        items = items.get("items") or items.get("results") or items.get("data") or []
+    out = [x for x in (_normalize_item(it) for it in items) if x]
     # Live results already match the keyword; only apply type/ai/sort locally.
     return _filter_sort(out, "", typ, sort, ai)
 
@@ -226,6 +474,26 @@ footer{color:var(--mut);font-size:13px;margin:34px 0 10px;text-align:center}
 .modal .x{position:absolute;top:12px;right:14px;border:0;background:none;font-size:20px;cursor:pointer;color:var(--mut)}
 .modal .go{width:100%}
 .dashrow{display:flex;justify-content:space-between;padding:12px 2px;border-top:1px solid var(--line);font-size:15px;text-align:left}
+.plan{cursor:pointer;transition:border-color .15s,box-shadow .15s}
+.plan.sel{border:2px solid var(--orange);box-shadow:0 8px 26px rgba(255,90,0,.18)}
+.selectbar{display:none;gap:14px;align-items:center;justify-content:center;margin-top:20px;flex-wrap:wrap}
+.selectbar.show{display:flex}
+.selectbar .selinfo{font-weight:700}
+.selectbar .go{padding:0 34px}
+.userchip{display:flex;gap:8px;align-items:center;font-size:14px;font-weight:600}
+.userchip .planchip{background:var(--soft);border:1px solid var(--line);border-radius:999px;padding:4px 11px;font-size:12.5px;text-transform:capitalize}
+.authform{display:grid;gap:12px;text-align:left;margin-top:6px}
+.authform label{font-size:13px;font-weight:700;color:var(--mut)}
+.authform input{width:100%;background:var(--bg);color:var(--ink);border:1px solid var(--line);border-radius:12px;padding:14px;font-size:16px;margin-top:5px}
+.autherr{color:#dc2626;font-size:14px;min-height:18px;text-align:left}
+.authswitch{font-size:14px;color:var(--mut);margin-top:4px}
+.authswitch button{background:none;border:0;color:var(--orange);font-weight:700;cursor:pointer;font-size:14px}
+.payopts{display:grid;gap:14px;text-align:left;margin-top:6px}
+.paybox{border:1px solid var(--line);border-radius:14px;padding:16px}
+.paybox h3{font-size:16px;margin-bottom:6px}
+.paybox p{margin:0 0 10px;font-size:14px}
+.paybox img.qr{width:180px;height:180px;display:block;margin:8px auto}
+.paybox .go,.paybox .ghost{width:100%;justify-content:center;text-decoration:none}
 @media(max-width:900px){.grid{grid-template-columns:repeat(2,1fr)}.stats{grid-template-columns:repeat(2,1fr)}.plans{grid-template-columns:1fr}}
 @media(max-width:640px){main{padding:22px 13px}h1{font-size:29px}.grid{grid-template-columns:1fr}
 .pillnav{order:3;width:100%;overflow-x:auto;flex-wrap:nowrap}.pillnav button{white-space:nowrap}
@@ -242,6 +510,7 @@ footer{color:var(--mut);font-size:13px;margin:34px 0 10px;text-align:center}
   <button data-nav="blog">✎ Blog</button>
  </nav>
  <div class="right">
+  <span id="authArea"></span>
   <button class="btn" id="dashBtn">Dashboard</button>
   <button class="btn orange" id="upgradeBtn">UPGRADE</button>
   <button class="btn icon" id="darkBtn" title="Dark mode">🌙</button>
@@ -251,7 +520,7 @@ footer{color:var(--mut);font-size:13px;margin:34px 0 10px;text-align:center}
  <section class="hero">
   <h1>Track Adobe Stock <span class="hl">Downloads</span></h1>
   <p class="tag">Search any keyword and see what actually sells — downloads, monthly performance and competition before you design.</p>
-  <span class="badge" id="badge">Sample data — live data coming soon</span>
+  <span class="badge" id="badge"__BADGE_STYLE__>Sample data — live data coming soon</span>
  </section>
  <section class="searchcard">
   <form class="bar" id="f">
@@ -312,21 +581,25 @@ footer{color:var(--mut);font-size:13px;margin:34px 0 10px;text-align:center}
    <button type="button" data-bill="annual">Annual</button>
   </div>
   <div class="plans">
-   <div class="plan"><h3>Free</h3><div class="price">$0</div><div class="per">forever</div>
+   <div class="plan" data-plan-card="free"><h3>Free</h3><div class="price">$0</div><div class="per">forever</div>
     <ul><li>2 searches per day</li><li>Download counts</li><li>All content types</li></ul>
-    <button data-plan="Free">Start Free</button></div>
-   <div class="plan"><h3>Starter</h3><div class="price" data-m="$4" data-a="$40">$4</div>
+    <button data-plan="free">Start Free</button></div>
+   <div class="plan" data-plan-card="starter"><h3>Starter</h3><div class="price" data-m="$4" data-a="$40">$4</div>
     <div class="per" data-m="per month" data-a="per year">per month</div>
     <ul><li>20 searches per day</li><li>Portfolio Tracker</li><li>Heat Map</li><li>Saved items</li></ul>
-    <button data-plan="Starter">Choose Starter</button></div>
-   <div class="plan hot"><h3>Pro <span class="pro">POPULAR</span></h3>
+    <button data-plan="starter">Choose Starter</button></div>
+   <div class="plan hot" data-plan-card="pro"><h3>Pro <span class="pro">POPULAR</span></h3>
     <div class="price" data-m="$8" data-a="$80">$8</div>
     <div class="per" data-m="per month" data-a="per year">per month</div>
     <ul><li>Unlimited searches</li><li>Trending best-sellers</li><li>Search by Image</li><li>CSV export</li></ul>
-    <button data-plan="Pro">Choose Pro</button></div>
+    <button data-plan="pro">Choose Pro</button></div>
+  </div>
+  <div class="selectbar" id="selectBar">
+   <span class="selinfo" id="selInfo"></span>
+   <button class="go" id="continueBtn" type="button">Select Plan</button>
   </div>
  </section>
- <footer>Stock Tracker — built for stock contributors. Download numbers shown are sample data until live data is connected.</footer>
+ <footer>Stock Tracker — built for stock contributors. __FOOTER_NOTE__</footer>
 </main>
 <div class="overlay" id="overlay"><div class="modal">
  <button class="x" id="modalX">✕</button>
@@ -336,7 +609,28 @@ footer{color:var(--mut);font-size:13px;margin:34px 0 10px;text-align:center}
  <div id="modalBody"></div>
  <button class="go" id="modalGo">See Plans</button>
 </div></div>
+<div class="overlay" id="authOverlay"><div class="modal">
+ <button class="x" id="authX">✕</button>
+ <div class="crown">👤</div>
+ <h2 id="authTitle">Create your account</h2>
+ <p id="authSub">Free account: 2 searches every day.</p>
+ <form class="authform" id="authForm">
+  <label>Email<input id="authEmail" type="email" required autocomplete="email" placeholder="you@example.com"></label>
+  <label>Password<input id="authPass" type="password" required minlength="6" autocomplete="current-password" placeholder="At least 6 characters"></label>
+  <div class="autherr" id="authErr"></div>
+  <button class="go" id="authSubmit" type="submit">Sign Up</button>
+  <div class="authswitch" id="authSwitch"></div>
+ </form>
+</div></div>
+<div class="overlay" id="payOverlay"><div class="modal" style="max-width:480px">
+ <button class="x" id="payX">✕</button>
+ <div class="crown">👑</div>
+ <h2 id="payTitle">Checkout</h2>
+ <p id="payText"></p>
+ <div class="payopts" id="payBody"></div>
+</div></div>
 <script>
+const ST_LIVE=__LIVE__;const ST_UPI="__UPI_ID__";
 const ICONS={idcard:'🪪',badge:'🏷️',lanyard:'🎗️',cards:'🗂️',flower:'🌸',tooth:'🦷',solar:'☀️',truck:'🚚',photo:'🖼️',cat:'🐱',mountain:'⛰️',abstract:'🎨',video:'🎬',ev:'🔌',phone:'📱'};
 const POPULAR=['business','technology','nature','background','people','food','travel','abstract','education','lifestyle'];
 const $=id=>document.getElementById(id);
@@ -353,10 +647,10 @@ $('darkBtn').onclick=()=>{document.body.classList.toggle('dark');
  store.set('dark',document.body.classList.contains('dark'));
  $('darkBtn').textContent=document.body.classList.contains('dark')?'☀️':'🌙';};
 
-function todayKey(){return new Date().toISOString().slice(0,10)}
-function usedToday(){const u=store.get('usage',{date:'',count:0});
- return u.date===todayKey()?u.count:0}
-function bumpUsage(){store.set('usage',{date:todayKey(),count:usedToday()+1})}
+let me=null; // {user, guest:{used,limit}} from /api/me
+function myPlan(){return me&&me.user?me.user.plan:'guest'}
+function myUsed(){return me?(me.user?me.user.searches_used_today:me.guest.used):0}
+function myLimit(){return me?(me.user?me.user.search_limit:me.guest.limit):2}
 
 function openModal(icon,title,text,bodyHtml,goText,goFn){
  $('modalIcon').textContent=icon;$('modalTitle').textContent=title;
@@ -369,6 +663,12 @@ function closeModal(){$('overlay').classList.remove('show')}
 $('modalX').onclick=closeModal;
 $('overlay').addEventListener('click',e=>{if(e.target.id==='overlay')closeModal()});
 function proModal(feature){
+ const plan=myPlan();
+ if(plan==='pro'||(plan==='starter'&&feature!=='Trending'&&feature!=='Search by Image')){
+  openModal('👑',feature,'This feature is included in your '+
+   plan.charAt(0).toUpperCase()+plan.slice(1)+' plan and opens with live data.','','OK',()=>{});
+  return;
+ }
  openModal('👑',feature+' is a PRO feature',
   'Upgrade to Starter or Pro to unlock '+feature+', more daily searches and full download analytics. Free plan includes 2 searches per day.');
 }
@@ -385,22 +685,93 @@ $('pillnav').addEventListener('click',e=>{
    'Guides on finding low-competition niches are coming soon.','','OK',()=>{});
  else window.scrollTo({top:0,behavior:'smooth'});
 });
-$('dashBtn').onclick=()=>{
- const used=usedToday();
- openModal('📊','Your Dashboard','You are on the Free plan.',
-  '<div class="dashrow"><span>Plan</span><b>Free</b></div>'+
-  '<div class="dashrow"><span>Searches used today</span><b>'+used+' / 2</b></div>'+
+$('dashBtn').onclick=async()=>{
+ await fetchMe();
+ const u=me&&me.user;
+ const plan=u?u.plan:'guest';
+ const limit=myLimit();
+ openModal('📊','Your Dashboard',
+  u?('Signed in as '+u.email):'You are browsing as a guest. Create a free account to save your plan.',
+  '<div class="dashrow"><span>Account</span><b>'+(u?esc(u.email):'Guest')+'</b></div>'+
+  '<div class="dashrow"><span>Plan</span><b style="text-transform:capitalize">'+plan+'</b></div>'+
+  '<div class="dashrow"><span>Searches used today</span><b>'+myUsed()+' / '+(limit===null?'Unlimited':limit)+'</b></div>'+
+  (u&&u.pending_plan?'<div class="dashrow"><span>Pending plan</span><b style="text-transform:capitalize">'+esc(u.pending_plan)+' (waiting for payment confirmation)</b></div>':'')+
   '<div class="dashrow"><span>Saved items</span><b>'+store.get('saved',[]).length+'</b></div>'+
-  '<div class="dashrow"><span>Data source</span><b id="dashSrc">Sample data</b></div>'+
+  '<div class="dashrow"><span>Data source</span><b>'+(ST_LIVE?'Live data':'Sample data')+'</b></div>'+
   '<div style="height:14px"></div>',
-  'Upgrade for more searches');
+  u?'Upgrade plan':'Create free account',
+  u?null:()=>openAuth('signup'));
 };
+let selectedPlan=null, billing='monthly', pendingPlanAfterAuth=null;
+const PLAN_LABEL={free:'Free — $0',starter:'Starter',pro:'Pro'};
+function planPriceText(plan){
+ if(plan==='free')return '$0';
+ const m={starter:['$4 / month','₹350'],pro:['$8 / month','₹700']};
+ const a={starter:['$40 / year','₹3,500'],pro:['$80 / year','₹7,000']};
+ const v=billing==='annual'?a[plan]:m[plan];
+ return v[0]+' ('+v[1]+' UPI)';
+}
+function selectPlan(plan){
+ selectedPlan=plan;
+ document.querySelectorAll('[data-plan-card]').forEach(c=>
+  c.classList.toggle('sel',c.dataset.planCard===plan));
+ $('selInfo').textContent='Selected: '+PLAN_LABEL[plan]+' · '+planPriceText(plan);
+ $('continueBtn').textContent=plan==='free'?'Continue with Free':'Select '+PLAN_LABEL[plan];
+ $('selectBar').classList.add('show');
+}
 document.querySelector('.plans').addEventListener('click',e=>{
- const b=e.target.closest('button[data-plan]');if(!b)return;
- if(b.dataset.plan==='Free'){window.scrollTo({top:0,behavior:'smooth'});return}
- openModal('👑',b.dataset.plan+' plan',
-  'Paid plans open soon. For now the Free plan gives you 2 searches per day — upgrade will be enabled when live data is connected.','','OK',()=>{});
+ const card=e.target.closest('[data-plan-card]');if(!card)return;
+ selectPlan(card.dataset.planCard);
 });
+$('continueBtn').onclick=()=>{if(selectedPlan)startCheckout(selectedPlan)};
+async function startCheckout(plan){
+ await fetchMe();
+ if(!me||!me.user){pendingPlanAfterAuth=plan;openAuth('signup');return}
+ if(plan==='free'){
+  const r=await fetch('/api/plan/select',{method:'POST',
+   headers:{'Content-Type':'application/json'},
+   body:JSON.stringify({plan:'free',billing:billing})});
+  const d=await r.json();
+  await fetchMe();
+  openModal('✅','Free plan active',
+   'Your free account is ready: 2 searches every day.','','Start searching',
+   ()=>window.scrollTo({top:0,behavior:'smooth'}));
+  return;
+ }
+ openCheckout(plan);
+}
+async function openCheckout(plan){
+ const r=await fetch('/api/plan/select',{method:'POST',
+  headers:{'Content-Type':'application/json'},
+  body:JSON.stringify({plan:plan,billing:billing})});
+ const d=await r.json();
+ if(!r.ok){openModal('⚠️','Checkout',d.error||'Please log in first.','','OK',()=>{});return}
+ const c=d.checkout;
+ $('payTitle').textContent=PLAN_LABEL[plan]+' plan — '+planPriceText(plan);
+ $('payText').textContent=c.message;
+ const upiQr=c.upi_link?
+  '<img class="qr" alt="UPI QR code" src="https://api.qrserver.com/v1/create-qr-code/?size=360x360&data='+
+   encodeURIComponent(c.upi_link)+'">':'';
+ $('payBody').innerHTML=
+  '<div class="paybox"><h3>🇮🇳 UPI — ₹'+c.inr.toLocaleString('en-IN')+'</h3>'+
+   (c.upi_id?upiQr+'<p>Scan with any UPI app, or pay to <b>'+esc(c.upi_id)+'</b></p>'
+            :'<p>UPI payment details will be shared after you tap “I have paid” / contact support. Amount: <b>₹'+c.inr.toLocaleString('en-IN')+'</b></p>')+
+  '</div>'+
+  '<div class="paybox"><h3>🌍 PayPal — $'+c.usd+'</h3>'+
+   '<p>Pay securely with PayPal (card accepted).</p>'+
+   '<a class="go" style="display:grid;place-items:center" href="'+esc(c.paypal_url)+'" target="_blank" rel="noopener">Pay $'+c.usd+' with PayPal</a></div>'+
+  '<button class="ghost" id="paidBtn" type="button">I have paid</button>'+
+  '<p style="font-size:13px;color:var(--mut);text-align:center">Plan activates after payment confirmation — it does not switch on automatically.</p>';
+ $('payOverlay').classList.add('show');
+ $('paidBtn').onclick=async()=>{
+  await fetchMe();
+  $('payBody').innerHTML='<div class="paybox"><h3>⏳ Payment pending confirmation</h3>'+
+   '<p>Thank you. Your '+PLAN_LABEL[plan]+' plan will activate after the payment is confirmed. '+
+   'You can keep using your current plan until then.</p></div>';
+ };
+}
+$('payX').onclick=()=>$('payOverlay').classList.remove('show');
+$('payOverlay').addEventListener('click',e=>{if(e.target.id==='payOverlay')e.target.classList.remove('show')});
 $('billToggle').addEventListener('click',e=>{
  const b=e.target.closest('button');if(!b)return;
  document.querySelectorAll('#billToggle button').forEach(x=>x.classList.remove('on'));
@@ -408,6 +779,8 @@ $('billToggle').addEventListener('click',e=>{
  const annual=b.dataset.bill==='annual';
  document.querySelectorAll('.plan .price[data-m]').forEach(el=>el.textContent=annual?el.dataset.a:el.dataset.m);
  document.querySelectorAll('.plan .per[data-m]').forEach(el=>el.textContent=annual?el.dataset.a:el.dataset.m);
+ billing=annual?'annual':'monthly';
+ if(selectedPlan)selectPlan(selectedPlan);
 });
 $('pasteBtn').onclick=async()=>{
  try{$('q').value=await navigator.clipboard.readText();$('q').focus()}
@@ -484,23 +857,27 @@ $('savedTabs').addEventListener('click',e=>{
 
 async function run(countUsage){
  const q=$('q').value.trim();
- if(countUsage){
-  if(usedToday()>=2){
-   openModal('⏳','Daily free limit reached',
-    'Free plan includes 2 searches per day and you have used both today. Upgrade to Starter for 20 searches per day or Pro for unlimited searches.');
-   return;
-  }
-  bumpUsage();pushRecent(q);
- }
+ if(countUsage)pushRecent(q);
  searched=true;
  const t0=performance.now();
- const params=new URLSearchParams({q:q,type:type,sort:$('sort').value,ai:ai});
+ const params=new URLSearchParams({q:q,type:type,sort:$('sort').value,ai:ai,count:countUsage?'1':'0'});
  const r=await fetch('/api/search?'+params.toString());
  const d=await r.json();const secs=((performance.now()-t0)/1000).toFixed(2);
+ if(r.status===429){
+  const plan=myPlan();
+  openModal('⏳','Daily search limit reached',
+   (plan==='guest'?'Guests and Free accounts get 2 searches per day. Create a free account, or upgrade: Starter gives 20 searches per day and Pro is unlimited.'
+    :plan==='starter'?'Starter plan gives 20 searches per day and you have used them all today. Upgrade to Pro for unlimited searches.'
+    :'You have reached today\'s search limit. Upgrade for more searches.'),
+   '','See Plans');
+  return;
+ }
+ if(d.usage&&me){if(me.user){me.user.searches_used_today=d.usage.used;me.user.search_limit=d.usage.limit}
+  else{me.guest.used=d.usage.used;me.guest.limit=d.usage.limit}}
  lastResults=d.results;
  const b=$('badge');
- if(d.source==='live'){b.textContent='Live data';b.classList.add('live');}
- else{b.textContent='Sample data — live data coming soon'+(d.error?' ('+d.error+')':'');b.classList.remove('live');}
+ if(d.source==='live'){b.style.display='none';}
+ else{b.style.display='inline-block';b.textContent='Sample data — live data coming soon'+(d.error?' ('+d.error+')':'');b.classList.remove('live');}
  $('count').innerHTML=fmt(d.results.length)+' results in <b>'+secs+'s</b>';
  $('stats').style.display='grid';
  const top=d.results.length?Math.max(...d.results.map(a=>+a.downloads||0)):0;
@@ -542,33 +919,243 @@ $('aiRadios').addEventListener('click',e=>{
  b.classList.add('on');ai=b.dataset.ai;
  if(searched)run(false);
 });
-renderRecent();renderSaved();emptyState();
+let authMode='signup';
+function renderAuth(){
+ const area=$('authArea');const u=me&&me.user;
+ if(u){
+  area.innerHTML='<span class="userchip">'+esc(u.email)+
+   '<span class="planchip">'+esc(u.plan)+'</span>'+
+   '<button class="btn" id="logoutBtn" type="button">Logout</button></span>';
+  $('logoutBtn').onclick=async()=>{
+   await fetch('/api/logout',{method:'POST'});await fetchMe();
+   openModal('👋','Logged out','You have been logged out.','','OK',()=>{});
+  };
+ }else{
+  area.innerHTML='<button class="btn" id="loginBtn" type="button">Login</button> '+
+   '<button class="btn orange" id="signupBtn" type="button">Sign Up</button>';
+  $('loginBtn').onclick=()=>openAuth('login');
+  $('signupBtn').onclick=()=>openAuth('signup');
+ }
+}
+async function fetchMe(){
+ try{const r=await fetch('/api/me');me=await r.json()}catch(e){me={user:null,guest:{used:0,limit:2}}}
+ renderAuth();return me;
+}
+function openAuth(mode){
+ authMode=mode;$('authErr').textContent='';
+ $('authTitle').textContent=mode==='signup'?'Create your account':'Welcome back';
+ $('authSub').textContent=mode==='signup'?'Free account: 2 searches every day.':'Log in to your Stock Tracker account.';
+ $('authSubmit').textContent=mode==='signup'?'Sign Up':'Login';
+ $('authPass').autocomplete=mode==='signup'?'new-password':'current-password';
+ $('authSwitch').innerHTML=mode==='signup'
+  ?'Already have an account? <button type="button" id="toLogin">Login</button>'
+  :'New here? <button type="button" id="toSignup">Sign Up free</button>';
+ const sw=$('authSwitch').querySelector('button');
+ if(sw)sw.onclick=()=>openAuth(mode==='signup'?'login':'signup');
+ $('authOverlay').classList.add('show');
+ setTimeout(()=>$('authEmail').focus(),50);
+}
+$('authX').onclick=()=>$('authOverlay').classList.remove('show');
+$('authOverlay').addEventListener('click',e=>{if(e.target.id==='authOverlay')e.target.classList.remove('show')});
+$('authForm').addEventListener('submit',async e=>{
+ e.preventDefault();$('authErr').textContent='';
+ const btn=$('authSubmit');btn.disabled=true;
+ try{
+  const r=await fetch(authMode==='signup'?'/api/signup':'/api/login',{
+   method:'POST',headers:{'Content-Type':'application/json'},
+   body:JSON.stringify({email:$('authEmail').value.trim(),password:$('authPass').value})});
+  const d=await r.json();
+  if(!r.ok){$('authErr').textContent=d.error||'Something went wrong. Try again.';return}
+  $('authOverlay').classList.remove('show');
+  await fetchMe();
+  if(pendingPlanAfterAuth){const p=pendingPlanAfterAuth;pendingPlanAfterAuth=null;
+   selectPlan(p);startCheckout(p);return}
+  openModal('✅',authMode==='signup'?'Account created':'Welcome back',
+   'You are on the '+(me.user?me.user.plan:'free')+' plan.','','Start searching',
+   ()=>window.scrollTo({top:0,behavior:'smooth'}));
+ }catch(err){$('authErr').textContent='Network error. Try again.'}
+ finally{btn.disabled=false}
+});
+renderRecent();renderSaved();emptyState();fetchMe();
 </script></body></html>"""
 
+def render_page():
+    live = bool(APIFY_TOKEN)
+    return (PAGE
+        .replace("__BADGE_STYLE__", ' style="display:none"' if live else "")
+        .replace("__FOOTER_NOTE__",
+                 "Live Adobe Stock data." if live else
+                 "Download numbers shown are sample data until live data is connected.")
+        .replace("__LIVE__", "true" if live else "false")
+        .replace("__UPI_ID__", re.sub(r"[^A-Za-z0-9@._-]", "", UPI_ID)))
+
 class H(BaseHTTPRequestHandler):
-    def _send(self, code, body, ctype):
+    def _send(self, code, body, ctype, headers=None):
         b = body.encode() if isinstance(body, str) else body
         self.send_response(code)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(b)))
+        for k, v in (headers or []):
+            self.send_header(k, v)
         self.end_headers(); self.wfile.write(b)
+
+    def _json(self, code, obj, headers=None):
+        self._send(code, json.dumps(obj), "application/json", headers)
+
+    def _cookie(self, name):
+        for part in self.headers.get("Cookie", "").split(";"):
+            if "=" in part:
+                k, v = part.strip().split("=", 1)
+                if k == name:
+                    return v
+        return ""
+
+    def _session_cookie(self, email):
+        token = make_token({"email": email, "exp": time.time() + 30 * 86400})
+        return ("Set-Cookie", f"st_session={token}; HttpOnly; Path=/; "
+                              f"Max-Age={30 * 86400}; SameSite=Lax")
+
+    def current_user(self):
+        data = read_token(self._cookie("st_session"))
+        if not data or not data.get("email"):
+            return None
+        try:
+            return user_get(data["email"])
+        except Exception:
+            return None
+
+    def guest_usage(self):
+        data = read_token(self._cookie("st_guest")) or {}
+        used = int(data.get("c") or 0) if data.get("d") == _today() else 0
+        return used
+
+    def _read_json(self):
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+            return json.loads(self.rfile.read(n).decode("utf-8", "replace") or "{}")
+        except Exception:
+            return {}
+
     def do_GET(self):
         u = urlparse(self.path); qs = parse_qs(u.query)
         if u.path == "/":
-            self._send(200, PAGE, "text/html; charset=utf-8")
+            self._send(200, render_page(), "text/html; charset=utf-8")
         elif u.path == "/health":
-            self._send(200, json.dumps({"ok": True, "source": "live" if APIFY_TOKEN else "sample"}),
-                       "application/json")
+            self._json(200, {"ok": True, "source": "live" if APIFY_TOKEN else "sample",
+                             "accounts": "supabase" if (SUPABASE_URL and SUPABASE_SERVICE_KEY) else "local"})
+        elif u.path == "/api/me":
+            user = self.current_user()
+            self._json(200, {"user": public_user(user),
+                             "guest": {"used": self.guest_usage(), "limit": PLAN_LIMITS["guest"]},
+                             "live": bool(APIFY_TOKEN)})
         elif u.path == "/api/search":
-            results, source, err = search(
-                qs.get("q", [""])[0], qs.get("type", ["all"])[0],
-                qs.get("sort", ["relevance"])[0], qs.get("ai", ["all"])[0])
-            self._send(200, json.dumps({"source": source, "error": err, "results": results}),
-                       "application/json")
+            self._search(qs)
         elif u.path == "/robots.txt":
             self._send(200, "User-agent: *\nAllow: /\n", "text/plain")
         else:
             self._send(404, "Not found", "text/plain")
+
+    def _search(self, qs):
+        count = qs.get("count", ["1"])[0] != "0"
+        user = self.current_user()
+        headers = []
+        if user:
+            plan = effective_plan(user)
+            used, limit = usage_of(user), PLAN_LIMITS[plan]
+            if count and limit is not None and used >= limit:
+                return self._json(429, {"error": "Daily search limit reached",
+                                        "usage": {"used": used, "limit": limit, "plan": plan}})
+            if count:
+                used += 1
+                try:
+                    user_update(user["email"], {"searches_date": _today(),
+                                                "searches_count": used})
+                except Exception:
+                    pass
+        else:
+            plan, limit = "guest", PLAN_LIMITS["guest"]
+            used = self.guest_usage()
+            if count and used >= limit:
+                return self._json(429, {"error": "Daily search limit reached",
+                                        "usage": {"used": used, "limit": limit, "plan": plan}})
+            if count:
+                used += 1
+                token = make_token({"d": _today(), "c": used,
+                                    "exp": time.time() + 2 * 86400})
+                headers.append(("Set-Cookie", f"st_guest={token}; HttpOnly; Path=/; "
+                                              f"Max-Age={2 * 86400}; SameSite=Lax"))
+        results, source, err = search(
+            qs.get("q", [""])[0], qs.get("type", ["all"])[0],
+            qs.get("sort", ["relevance"])[0], qs.get("ai", ["all"])[0])
+        self._json(200, {"source": source, "error": err, "results": results,
+                         "usage": {"used": used, "limit": limit, "plan": plan}}, headers)
+
+    def do_POST(self):
+        u = urlparse(self.path)
+        if u.path == "/api/logout":
+            return self._json(200, {"ok": True},
+                              [("Set-Cookie", "st_session=; HttpOnly; Path=/; Max-Age=0; SameSite=Lax")])
+        body = self._read_json()
+        if u.path in ("/api/signup", "/api/login"):
+            return self._auth(u.path, body)
+        if u.path == "/api/plan/select":
+            return self._plan_select(body)
+        self._send(404, "Not found", "text/plain")
+
+    def _auth(self, path, body):
+        email = str(body.get("email") or "").strip().lower()
+        pw = str(body.get("password") or "")
+        if not re.match(r"^[^@\s]+@[^@\s]+\.[^@\s]+$", email):
+            return self._json(400, {"error": "Enter a valid email address."})
+        if len(pw) < 6:
+            return self._json(400, {"error": "Password must be at least 6 characters."})
+        try:
+            existing = user_get(email)
+        except Exception as e:
+            return self._json(500, {"error": f"Account storage error: {e}"})
+        if path == "/api/signup":
+            if existing:
+                return self._json(409, {"error": "Account already exists. Please log in."})
+            user = {"email": email, "password_hash": hash_password(pw),
+                    "plan": "pro" if email == OWNER_EMAIL else "free",
+                    "plan_expires": None, "pending_plan": None,
+                    "searches_date": _today(), "searches_count": 0,
+                    "created_at": datetime.now(timezone.utc).isoformat()}
+            try:
+                user_create(user)
+            except Exception as e:
+                return self._json(500, {"error": f"Could not create account: {e}"})
+            return self._json(200, {"ok": True, "user": public_user(user)},
+                              [self._session_cookie(email)])
+        # login
+        if not existing or not verify_password(pw, existing.get("password_hash") or ""):
+            return self._json(401, {"error": "Wrong email or password."})
+        if email == OWNER_EMAIL and effective_plan(existing) != "pro":
+            existing = user_update(email, {"plan": "pro"}) or existing
+        return self._json(200, {"ok": True, "user": public_user(existing)},
+                          [self._session_cookie(email)])
+
+    def _plan_select(self, body):
+        user = self.current_user()
+        if not user:
+            return self._json(401, {"error": "Please sign up or log in first."})
+        plan = str(body.get("plan") or "").lower()
+        billing = "annual" if str(body.get("billing") or "") == "annual" else "monthly"
+        if plan not in ("free", "starter", "pro"):
+            return self._json(400, {"error": "Unknown plan."})
+        if plan == "free":
+            if user["email"].lower() != OWNER_EMAIL:
+                user = user_update(user["email"],
+                                   {"plan": "free", "plan_expires": None,
+                                    "pending_plan": None}) or user
+            return self._json(200, {"ok": True, "activated": True,
+                                    "user": public_user(user)})
+        # Paid: record pending only — never auto-activate on click.
+        user = user_update(user["email"], {"pending_plan": plan}) or user
+        return self._json(200, {"ok": True, "activated": False,
+                                "checkout": checkout_info(plan, billing, user["email"]),
+                                "user": public_user(user)})
+
     def log_message(self, *a):
         pass
 

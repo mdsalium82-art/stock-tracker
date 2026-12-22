@@ -10,3 +10,15 @@ services:
         sync: false
       - key: APIFY_ACTOR_ID
         value: quarra~adobe-stock-scraper
+      - key: AUTH_SECRET
+        sync: false
+      - key: SUPABASE_URL
+        sync: false
+      - key: SUPABASE_SERVICE_KEY
+        sync: false
+      - key: UPI_ID
+        sync: false
+      - key: OWNER_EMAIL
+        value: mdsalium82@gmail.com
+      - key: PAYPAL_EMAIL
+        value: mdsalium82@gmail.com
