@@ -427,9 +427,9 @@ _APIFY_CACHE = {}  # (q, type, sort, ai, needed) -> (expires_at, results); live 
 _APIFY_CACHE_TTL = 24 * 3600
 _SORT_MAP = {"most_downloaded": "downloads", "newest": "newest",
              "featured": "featured", "undiscovered": "undiscovered"}
-_TYPE_MAP = {"vector": "vectors", "photo": "images",
-             "illustration": "illustrations", "video": "videos",
-             "template": "templates", "3d": "3d"}
+_TYPE_MAP = {"vector": "vector", "photo": "photo",
+             "illustration": "illustration", "video": "video",
+             "template": "template", "3d": "3d", "audio": "audio"}
 
 def _apify_payload(q, typ, sort="relevance", needed=PER_PAGE):
     payload = {"searchQueries": [q or "id card icon"],
@@ -1051,8 +1051,10 @@ async function run(countUsage,keepPage){
   const on=isSaved(a);
   const thumb=a.thumbnailUrl||a.thumbnail||'';
   const isVid=a.type==='video'||/\.(mp4|webm|mov|m4v)(\?|#|$)/i.test(a.previewUrl||thumb);
-  const vidSrc=a.previewUrl||(isVid&&/\.(mp4|webm|mov|m4v)(\?|#|$)/i.test(thumb)?thumb:'');
-  const poster=thumb&&thumb!==vidSrc?thumb:'';
+  const rawVid=a.previewUrl||(isVid&&/\.(mp4|webm|mov|m4v)(\?|#|$)/i.test(thumb)?thumb:'');
+  let vidSrc=rawVid;
+  try{if(rawVid&&new URL(rawVid).hostname==='stock.adobe.com')vidSrc='/api/preview?u='+encodeURIComponent(rawVid)}catch(e){}
+  const poster=thumb&&thumb!==rawVid?thumb:'';
   let media;
   if(vidSrc){
    media='<video class="preview" muted loop playsinline preload="metadata" src="'+esc(vidSrc)+'"'+(poster?' poster="'+esc(poster)+'"':'')+'></video>'+
@@ -1299,6 +1301,17 @@ def render_page():
         .replace("__GOOGLE_CLIENT_ID__",
                  re.sub(r"[^A-Za-z0-9._-]", "", GOOGLE_CLIENT_ID)))
 
+def _preview_allowed(url):
+    """Only Adobe Stock watermarked-preview URLs may be proxied."""
+    try:
+        p = urlparse(url or "")
+        return (p.scheme == "https" and p.hostname == "stock.adobe.com"
+                and not p.username and not p.password
+                and p.port in (None, 443)
+                and p.path.startswith("/Rest/Libraries/"))
+    except Exception:
+        return False
+
 class H(BaseHTTPRequestHandler):
     def _send(self, code, body, ctype, headers=None):
         b = body.encode() if isinstance(body, str) else body
@@ -1361,6 +1374,8 @@ class H(BaseHTTPRequestHandler):
                              "live": bool(APIFY_TOKEN)})
         elif u.path == "/api/search":
             self._search(qs)
+        elif u.path == "/api/preview":
+            self._preview(qs)
         elif u.path == "/privacy":
             self._send(200, PRIVACY, "text/html; charset=utf-8")
         elif u.path == "/terms":
@@ -1369,6 +1384,47 @@ class H(BaseHTTPRequestHandler):
             self._send(200, "User-agent: *\nAllow: /\n", "text/plain")
         else:
             self._send(404, "Not found", "text/plain")
+
+    def _preview(self, qs):
+        url = qs.get("u", [""])[0]
+        if not _preview_allowed(url):
+            return self._json(403, {"error": "Preview URL not allowed."})
+        headers = {"User-Agent": "Mozilla/5.0 StockTracker",
+                   "Accept": "video/*,*/*;q=0.8"}
+        rng = self.headers.get("Range")
+        if rng:
+            headers["Range"] = rng
+        req = urllib.request.Request(url, headers=headers)
+        try:
+            # urlopen follows redirects (Adobe sends previews to its CDN).
+            with urllib.request.urlopen(req, timeout=30) as r:
+                self.send_response(r.status)
+                self.send_header("Content-Type",
+                                 r.headers.get("Content-Type") or "video/mp4")
+                for h in ("Content-Length", "Content-Range", "Cache-Control"):
+                    if r.headers.get(h):
+                        self.send_header(h, r.headers[h])
+                self.send_header("Accept-Ranges",
+                                 r.headers.get("Accept-Ranges") or "bytes")
+                self.end_headers()
+                while True:
+                    chunk = r.read(65536)
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+        except urllib.error.HTTPError as e:
+            try:
+                body = e.read()[:512]
+            except Exception:
+                body = b""
+            self._send(e.code, body, "text/plain")
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        except Exception as e:
+            try:
+                self._json(502, {"error": f"Preview fetch failed: {e}"})
+            except Exception:
+                pass
 
     def _search(self, qs):
         count = qs.get("count", ["1"])[0] != "0"
