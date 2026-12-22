@@ -496,9 +496,16 @@ _TYPE_MAP = {"vector": "vector", "photo": "photo",
 def _apify_payload(q, typ, sort="relevance", needed=PER_PAGE,
                    contributor="", asset=""):
     if asset:
-        return {"assetIds": [asset], "maxItems": 1}
+        # IDs as integers: string IDs silently matched 0 assets live.
+        return {"assetIds": [int(asset) if str(asset).isdigit() else asset],
+                "maxItems": 1}
     if contributor:
-        payload = {"contributorIds": [contributor], "maxItems": needed}
+        # Integer ID + contributor page startUrl: string contributorIds
+        # returned live 0 results for a valid contributor.
+        payload = {"contributorIds": [int(contributor)
+                                      if str(contributor).isdigit() else contributor],
+                   "startUrls": [f"https://stock.adobe.com/contributor/{contributor}"],
+                   "maxItems": needed, "maxItemsPerSearch": needed}
         if sort in _SORT_MAP:
             payload["sortBy"] = _SORT_MAP[sort]
         if typ and typ != "all" and typ in _TYPE_MAP:
@@ -1396,17 +1403,25 @@ $('portForm').addEventListener('submit',e=>{
  if(!id){showToast('Paste a contributor link or ID');return}
  runProfile(id,true);
 });
+function saveTracked(id,patch){
+ const prev=trackedList().find(x=>x.id===id)||{};
+ const clean={};Object.keys(patch||{}).forEach(k=>{if(patch[k]!==undefined)clean[k]=patch[k]});
+ const list=trackedList().filter(x=>x.id!==id);
+ list.unshift(Object.assign({id:id,name:'',country:'',total:0,assets:0},prev,clean));
+ store.set('profiles',list.slice(0,20));renderTracked();
+}
 function runProfile(id,countUsage){
- $('portInput').value=id;
+ $('portInput').value=id;$('q').value='';
+ saveTracked(id);  // chip saved on attempt, even if 0 results come back
  history.replaceState(null,'','/?contributor='+encodeURIComponent(id));
  run(countUsage,false,{contributor:id});
 }
 function updateProfileHead(id){
  const head=$('profileHead');
- if(!id||!lastResults.length){head.classList.remove('show');head.innerHTML='';return}
- const first=lastResults[0];
+ if(!id){head.classList.remove('show');head.innerHTML='';return}
+ const first=lastResults[0]||{};
  const total=lastResults.reduce((s,a)=>s+(+a.downloads||0),0);
- const avg=Math.round(lastResults.reduce((s,a)=>s+(+a.per_month||0),0)/lastResults.length);
+ const avg=lastResults.length?Math.round(lastResults.reduce((s,a)=>s+(+a.per_month||0),0)/lastResults.length):0;
  head.innerHTML='<h2>👤 '+esc(first.contributor||('Contributor '+id))+
   (first.country?' <small style="font-size:15px;opacity:.85">'+esc(first.country)+'</small>':'')+'</h2>'+
   '<div style="opacity:.85">Contributor ID '+esc(id)+' · '+
@@ -1425,22 +1440,29 @@ function updateProfileHead(id){
    :(+b[v]||0)-(+a[v]||0));
   selected.clear();updateToolbar();renderCards();
  };
- let list=trackedList().filter(x=>x.id!==id);
- list.unshift({id:id,name:first.contributor||'',country:first.country||'',total:total,assets:lastResults.length});
- store.set('profiles',list.slice(0,20));renderTracked();
+ saveTracked(id,lastResults.length
+  ?{name:first.contributor||undefined,country:first.country||undefined,
+    total:total,assets:lastResults.length}
+  :{});  // 0 results: keep the chip (and any earlier totals) as saved on attempt
 }
 async function run(countUsage,keepPage,override){
  const q=$('q').value.trim();
+ // Contributor mode only survives empty-q re-runs (filters/pagination).
+ // Any typed keyword/asset search clears it, even with ?contributor= in URL.
  const keepMode=(!override&&currentMode.contributor&&!q)?currentMode:null;
  currentMode=override||keepMode||{};
  if(!override&&!keepMode){
   const cid=/contributor\/\d+/i.test(q)?extractContributorId(q):'';
   const aid=cid?'':extractAssetId(q);
-  if(cid)currentMode={contributor:cid};
+  if(cid){currentMode={contributor:cid};saveTracked(cid)}
   else if(aid)currentMode={asset:aid};
  }
- if(countUsage&&!currentMode.contributor&&!currentMode.asset){pushRecent(q);
-  if(location.search)history.replaceState(null,'','/')}
+ if(currentMode.contributor){
+  history.replaceState(null,'','/?contributor='+encodeURIComponent(currentMode.contributor));
+ }else if(location.search){
+  history.replaceState(null,'','/');  // drop stale ?contributor=/?asset=
+ }
+ if(countUsage&&!currentMode.contributor&&!currentMode.asset)pushRecent(q);
  if(!keepPage)page=1;
  searched=true;
  const t0=performance.now();
@@ -1997,6 +2019,8 @@ class H(BaseHTTPRequestHandler):
         page = max(1, min(MAX_PAGE, page))
         contributor = extract_contributor_id(qs.get("contributor", [""])[0])
         asset = extract_asset_id(qs.get("asset", [""])[0])
+        if asset:
+            contributor = ""  # asset lookup wins over a stale contributor param
         results, source, err = search(
             qs.get("q", [""])[0], qs.get("type", ["all"])[0],
             qs.get("sort", ["relevance"])[0], qs.get("ai", ["all"])[0], page=page,
