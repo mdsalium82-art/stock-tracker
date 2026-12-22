@@ -937,7 +937,6 @@ body.dark .lbmedia{background:#16294f}
   <button class="on" data-nav="search">🔍 Search</button>
   <button data-nav="trending">🔥 Trending</button>
   <button data-nav="portfolio">💼 Portfolio</button>
-  <button data-nav="pro" data-feature="Heat Map">▦ Heat Map <span class="pro">PRO</span></button>
   <button data-nav="tools">🛠 Tools</button>
   <button data-nav="blog">✎ Blog</button>
  </nav>
