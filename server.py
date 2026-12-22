@@ -655,7 +655,42 @@ def _paginate(results, page):
     start = (page - 1) * PER_PAGE
     return results[start:start + PER_PAGE], (len(results) == page * PER_PAGE and page < MAX_PAGE)
 
+def _merge_feed(a, b, needed):
+    """Interleave most-downloaded + newest, deduped, like Adobe's
+    no-keyword relevant feed (recent assets people are downloading)."""
+    out, seen = [], set()
+    for i in range(max(len(a), len(b))):
+        for src in (a, b):
+            if i >= len(src):
+                continue
+            x = src[i]
+            k = x.get("asset_id") or x.get("url") or (x.get("title"), x.get("contributor"))
+            if k in seen:
+                continue
+            seen.add(k); out.append(x)
+            if len(out) >= needed:
+                return out
+    return out
+
 def search(q, typ, sort="relevance", ai="all", page=1, contributor="", asset=""):
+    # Empty keyword (Adobe-style): relevant recent downloads feed.
+    feed = not (q or "").strip() and not contributor and not asset
+    if feed and sort in ("", "relevance"):
+        needed = page * PER_PAGE
+        if APIFY_TOKEN:
+            try:
+                hot, t1 = apify_search("icon", typ, "most_downloaded", ai, needed=needed)
+                new, t2 = apify_search("icon", typ, "newest", ai, needed=needed)
+                return _merge_feed(hot, new, needed), "live", None, max(t1, t2)
+            except Exception as e:  # fall back, but say so — never fake live
+                return (_merge_feed(sample_search("icon", typ, "most_downloaded", ai),
+                                    sample_search("icon", typ, "newest", ai), needed),
+                        "sample", f"Live data error: {e}", 0)
+        return (_merge_feed(sample_search("icon", typ, "most_downloaded", ai),
+                            sample_search("icon", typ, "newest", ai), needed),
+                "sample", None, 0)
+    if feed:
+        q = "icon"  # explicit sort chosen: single-sort feed query
     def fallback():
         if asset:
             return sample_asset(asset)
@@ -718,6 +753,12 @@ h1 .hl{color:var(--orange)}
 .radios button{border:0;background:none;color:var(--ink);padding:8px 14px;border-radius:999px;font-size:14px;font-weight:600;cursor:pointer}
 .radios button.on{background:var(--navy);color:#fff}
 body.dark .radios button.on{background:var(--orange)}
+.loadmsg{grid-column:1/-1;text-align:center;color:var(--mut);font-weight:700;padding:56px 14px}
+.spin{display:inline-block;width:34px;height:34px;vertical-align:middle;
+ border:4px solid var(--line);border-top-color:#ff5a00;border-radius:50%;animation:spin .7s linear infinite}
+.loadmsg .spin{display:block;margin:0 auto 14px}
+@keyframes spin{100%{transform:rotate(360deg)}}
+.feedlabel{display:none;margin:18px 0 2px;font-size:21px;font-weight:800}.feedlabel small{display:block;font-size:13.5px;font-weight:600;color:var(--mut);margin-top:2px}
 .tabs{display:flex;gap:9px;flex-wrap:wrap;margin:20px 0 4px;align-items:center}
 .tab{background:var(--card);border:1px solid var(--line);padding:10px 19px;border-radius:12px;font-size:15px;cursor:pointer;font-weight:600;color:var(--ink)}
 .tab.on{background:var(--orange);border-color:var(--orange);color:#fff}
@@ -996,6 +1037,7 @@ body.dark .lbmedia{background:#16294f}
   <button class="tab" data-t="video">▶ Video</button>
   <span class="count" id="count"></span>
  </div>
+ <div class="feedlabel" id="feedLabel">⬇ Recent downloads<small>Relevant assets people are downloading now — search a keyword to narrow down.</small></div>
  <section class="stats" id="stats" style="display:none">
   <div class="stat"><small>Total results</small><div class="n" id="sTotal">—</div></div>
   <div class="stat"><small>Top downloads</small><div class="n" id="sTop">—</div></div>
@@ -1149,7 +1191,7 @@ const TRENDING=[['💼','business icon'],['🤖','ai technology'],['💍','weddi
 const $=id=>document.getElementById(id);
 const fmt=n=>Number(n||0).toLocaleString('en-US');
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-let type='all', ai='all', searched=false, lastResults=[], page=1, hasNext=false, lastTotal=0;
+let type='all', ai='all', searched=false, lastResults=[], page=1, hasNext=false, lastTotal=0, lastFeed=false;
 const store={
  get(k,d){try{return JSON.parse(localStorage.getItem('st_'+k))??d}catch(e){return d}},
  set(k,v){try{localStorage.setItem('st_'+k,JSON.stringify(v))}catch(e){}}
@@ -1341,10 +1383,11 @@ function perfScore(a){return a.downloads>0?Math.max(1,Math.min(100,Math.round((+
 function perfClass(score){return score>=90?' perf-top':score>=70?' perf-high':score>=35?' perf-mid':''}
 function updateToolbar(){
  const n=lastResults.length;
+ const pre=lastFeed?'Recent downloads · ':'';
  if(lastTotal&&lastTotal>n){$('tbCount').textContent=fmt(lastTotal);
-  $('tbLabel').textContent='Results ('+fmt(n)+' shown · Page '+page+')';}
+  $('tbLabel').textContent=pre+'Results ('+fmt(n)+' shown · Page '+page+')';}
  else{$('tbCount').textContent=fmt(n);
-  $('tbLabel').textContent='shown · Page '+page;}
+  $('tbLabel').textContent=pre+'shown · Page '+page;}
  $('exportBtn').textContent='⬇ Export CSV ('+(selected.size||n)+')';
  const all=n>0&&selected.size===n;
  $('selectAllBtn').textContent=all?'◎ Deselect All':'◎ Select All';
@@ -1651,6 +1694,12 @@ function updateProfileHead(id){
     total:total,assets:lastResults.length}
   :{});  // 0 results: keep the chip (and any earlier totals) as saved on attempt
 }
+function showLoading(msg){
+ $('toolbar').style.display='none';$('pager').style.display='none';
+ $('count').innerHTML='';
+ $('grid').innerHTML='<div class="loadmsg" role="status" aria-live="polite">'+
+  '<span class="spin"></span>'+esc(msg||'Loading…')+'</div>';
+}
 async function run(countUsage,keepPage,override){
  const q=$('q').value.trim();
  // Contributor mode only survives empty-q re-runs (filters/pagination).
@@ -1668,6 +1717,8 @@ async function run(countUsage,keepPage,override){
  }else if(location.search){
   history.replaceState(null,'','/');  // drop stale ?contributor=/?asset=
  }
+ const isFeed=!q&&!currentMode.contributor&&!currentMode.asset;
+ if(isFeed)countUsage=false;  // empty search / home feed: no quota, no error
  if(countUsage&&!currentMode.contributor&&!currentMode.asset)pushRecent(q);
  if(!keepPage)page=1;
  searched=true;
@@ -1677,9 +1728,16 @@ async function run(countUsage,keepPage,override){
   count:countUsage?'1':'0',page:page});
  if(currentMode.contributor)params.set('contributor',currentMode.contributor);
  if(currentMode.asset)params.set('asset',currentMode.asset);
- const r=await fetch('/api/search?'+params.toString());
- const d=await r.json();const secs=((performance.now()-t0)/1000).toFixed(2);
+ if(isFeed)$('feedLabel').style.display='block';
+ showLoading(isFeed?'Loading recent downloads…'
+  :currentMode.contributor?'Loading portfolio…'
+  :currentMode.asset?'Loading asset…':'Loading results…');
+ let r,d;
+ try{r=await fetch('/api/search?'+params.toString());d=await r.json()}
+ catch(e){$('grid').innerHTML='<div class="empty"><h3>Could not load</h3><p>Check your connection and press Search again.</p></div>';return}
+ const secs=((performance.now()-t0)/1000).toFixed(2);
  if(r.status===429){
+  $('count').textContent='';$('grid').innerHTML='<div class="empty"><h3>Daily search limit reached</h3></div>';
   const plan=myPlan();
   openModal('⏳','Daily search limit reached',
    (plan==='guest'?'Guests and Free accounts get 2 searches per day. Create a free account, or upgrade: Starter gives 20 searches per day and Pro is unlimited.'
@@ -1691,6 +1749,7 @@ async function run(countUsage,keepPage,override){
  if(d.usage&&me){if(me.user){me.user.searches_used_today=d.usage.used;me.user.search_limit=d.usage.limit}
   else{me.guest.used=d.usage.used;me.guest.limit=d.usage.limit}}
  lastResults=d.results;page=d.page||page;hasNext=!!d.has_next;lastTotal=+d.total||0;
+ lastFeed=!!d.feed;$('feedLabel').style.display=lastFeed?'block':'none';
  selected.clear();
  $('toolbar').style.display=d.results.length?'flex':'none';
  $('tbSort').value=$('sort').value;$('tbType').value=type;
@@ -1702,7 +1761,7 @@ async function run(countUsage,keepPage,override){
  const b=$('badge');
  if(d.source==='live'){b.style.display='none';}
  else{b.style.display='inline-block';b.textContent='Sample data — live data coming soon'+(d.error?' ('+d.error+')':'');b.classList.remove('live');}
- $('count').innerHTML=(lastTotal&&lastTotal>d.results.length
+ $('count').innerHTML=(lastFeed?'⬇ <b>Recent downloads</b> · ':'')+(lastTotal&&lastTotal>d.results.length
    ?'Total '+fmt(lastTotal)+' results · '+fmt(d.results.length)+' shown'
    :fmt(d.results.length)+' shown')+' · Page '+page+' in <b>'+secs+'s</b>';
  $('stats').style.display='grid';
@@ -2006,6 +2065,7 @@ renderRecent();renderSaved();emptyState();fetchMe();renderTracked();
  const aid=extractAssetId(u.get('asset')||'');
  if(cid){showSection('portfolio');runProfile(cid,true)}
  else if(aid){$('q').value=aid;run(true,false,{asset:aid})}
+ else run(false);  // home first load: Recent downloads feed, quota count=0
 })();
 </script></body></html>"""
 
@@ -2225,6 +2285,13 @@ class H(BaseHTTPRequestHandler):
 
     def _search(self, qs):
         count = qs.get("count", ["1"])[0] != "0"
+        contributor = extract_contributor_id(qs.get("contributor", [""])[0])
+        asset = extract_asset_id(qs.get("asset", [""])[0])
+        if asset:
+            contributor = ""  # asset lookup wins over a stale contributor param
+        feed = not qs.get("q", [""])[0].strip() and not contributor and not asset
+        if feed:
+            count = False  # home/empty-search feed never uses daily quota
         user = self.current_user()
         headers = []
         if user and is_disabled(user):
@@ -2259,10 +2326,6 @@ class H(BaseHTTPRequestHandler):
         except (TypeError, ValueError):
             page = 1
         page = max(1, min(MAX_PAGE, page))
-        contributor = extract_contributor_id(qs.get("contributor", [""])[0])
-        asset = extract_asset_id(qs.get("asset", [""])[0])
-        if asset:
-            contributor = ""  # asset lookup wins over a stale contributor param
         results, source, err, total = search(
             qs.get("q", [""])[0], qs.get("type", ["all"])[0],
             qs.get("sort", ["relevance"])[0], qs.get("ai", ["all"])[0], page=page,
@@ -2274,6 +2337,8 @@ class H(BaseHTTPRequestHandler):
                          "contributor": contributor, "asset": asset,
                          "page": page, "per_page": PER_PAGE, "has_next": has_next,
                          "total": total or None,
+                         "feed": "recent_downloads" if feed else None,
+                         "feed_label": "Recent downloads" if feed else None,
                          "usage": {"used": used, "limit": limit, "plan": plan}}, headers)
 
     def do_POST(self):
