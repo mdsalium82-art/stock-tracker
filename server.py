@@ -18,6 +18,7 @@ AUTH_SECRET = os.environ.get("AUTH_SECRET", "dev-only-change-me").encode()
 OWNER_EMAIL = os.environ.get("OWNER_EMAIL", "mdsalium82@gmail.com").strip().lower()
 UPI_ID = os.environ.get("UPI_ID", "").strip()
 PAYPAL_EMAIL = os.environ.get("PAYPAL_EMAIL", "mdsalium82@gmail.com").strip()
+GOOGLE_CLIENT_ID = os.environ.get("GOOGLE_CLIENT_ID", "").strip()
 USERS_FILE = os.environ.get("USERS_FILE", os.path.join(
     os.path.dirname(os.path.abspath(__file__)), "users.json"))
 PLAN_LIMITS = {"guest": 2, "free": 2, "starter": 20, "pro": None}  # None = unlimited
@@ -44,6 +45,42 @@ def verify_password(pw, stored):
         return hmac.compare_digest(dk, base64.b64decode(dk_b64))
     except Exception:
         return False
+
+# ---- Google Identity Services verification ----
+def _google_tokeninfo(credential):
+    url = ("https://oauth2.googleapis.com/tokeninfo?id_token="
+           + urllib.parse.quote(credential))
+    with urllib.request.urlopen(url, timeout=15) as r:
+        return json.loads(r.read().decode("utf-8", "replace"))
+
+def verify_google_credential(credential, fetcher=None):
+    """Return verified email or raise ValueError. fetcher injectable for tests."""
+    if not GOOGLE_CLIENT_ID:
+        raise ValueError("not_configured")
+    if not credential or not isinstance(credential, str):
+        raise ValueError("missing_credential")
+    try:
+        info = (fetcher or _google_tokeninfo)(credential)
+    except ValueError:
+        raise
+    except Exception:
+        raise ValueError("invalid_token")
+    if not isinstance(info, dict):
+        raise ValueError("invalid_token")
+    if info.get("aud") != GOOGLE_CLIENT_ID:
+        raise ValueError("wrong_audience")
+    if str(info.get("email_verified")).lower() != "true":
+        raise ValueError("email_not_verified")
+    try:
+        exp = int(info.get("exp") or 0)
+    except Exception:
+        exp = 0
+    if exp <= time.time():
+        raise ValueError("token_expired")
+    email = str(info.get("email") or "").strip().lower()
+    if not re.match(r"^[^@\s]+@[^@\s]+\.[^@\s]+$", email):
+        raise ValueError("invalid_email")
+    return email
 
 # ---- signed tokens (session + guest usage cookie) ----
 def _b64e(b): return base64.urlsafe_b64encode(b).decode().rstrip("=")
@@ -102,9 +139,11 @@ def user_get(email):
     with _lock:
         return _local_load().get(email)
 
+_SB_COLS = {"email", "password_hash", "plan", "plan_expires", "pending_plan",
+            "searches_date", "searches_count", "created_at"}
 def user_create(user):
     if SUPABASE_URL and SUPABASE_SERVICE_KEY:
-        _sb("POST", "stock_users", user)
+        _sb("POST", "stock_users", {k: v for k, v in user.items() if k in _SB_COLS})
     else:
         with _lock:
             users = _local_load(); users[user["email"]] = user; _local_save(users)
@@ -113,7 +152,8 @@ def user_create(user):
 def user_update(email, fields):
     email = email.lower()
     if SUPABASE_URL and SUPABASE_SERVICE_KEY:
-        rows = _sb("PATCH", "stock_users?email=eq." + urllib.parse.quote(email), fields)
+        rows = _sb("PATCH", "stock_users?email=eq." + urllib.parse.quote(email),
+                   {k: v for k, v in fields.items() if k in _SB_COLS})
         return rows[0] if rows else None
     with _lock:
         users = _local_load()
@@ -375,6 +415,7 @@ PAGE = r"""<!DOCTYPE html><html lang="en"><head><meta charset="utf-8">
 <title>Stock Tracker — Adobe Stock Download Tracker</title>
 <meta name="description" content="Stock Tracker: search Adobe Stock niches by keyword and see download counts, downloads per month, contributor and upload date. Find winning niches before you design.">
 <meta property="og:title" content="Stock Tracker — Adobe Stock Download Tracker">
+<script src="https://accounts.google.com/gsi/client" async defer></script>
 <meta property="og:description" content="See what actually sells on Adobe Stock: downloads, per-month performance and competition by keyword.">
 <style>
 :root{--bg:#f4f6fb;--card:#fff;--ink:#0b1e3a;--mut:#43597a;--line:#dbe3f0;--navy:#071a3d;--orange:#ff5a00;--soft:#eef2f9}
@@ -490,6 +531,10 @@ footer{color:var(--mut);font-size:13px;margin:34px 0 10px;text-align:center}
 .autherr{color:#dc2626;font-size:14px;min-height:18px;text-align:left}
 .authswitch{font-size:14px;color:var(--mut);margin-top:4px}
 .authswitch button{background:none;border:0;color:var(--orange);font-weight:700;cursor:pointer;font-size:14px}
+.gwrap{display:grid;gap:12px;justify-items:center;margin-top:14px}
+.gdiv{display:flex;align-items:center;gap:12px;width:100%;color:var(--mut);font-size:13px}
+.gdiv::before,.gdiv::after{content:"";flex:1;border-top:1px solid var(--line)}
+#googleHeaderBtn{display:inline-flex;align-items:center}
 .payopts{display:grid;gap:14px;text-align:left;margin-top:6px}
 .paybox{border:1px solid var(--line);border-radius:14px;padding:16px}
 .paybox h3{font-size:16px;margin-bottom:6px}
@@ -601,7 +646,10 @@ footer{color:var(--mut);font-size:13px;margin:34px 0 10px;text-align:center}
    <button class="go" id="continueBtn" type="button">Select Plan</button>
   </div>
  </section>
- <footer>Stock Tracker — built for stock contributors. __FOOTER_NOTE__</footer>
+ <footer>Stock Tracker — built for stock contributors. __FOOTER_NOTE__<br>
+ <a href="/privacy" style="color:var(--orange);font-weight:700">Privacy Policy</a> ·
+ <a href="/terms" style="color:var(--orange);font-weight:700">Terms of Service</a> ·
+ <a href="mailto:mdsalium82@gmail.com" style="color:var(--orange);font-weight:700">Contact</a></footer>
 </main>
 <div class="overlay" id="overlay"><div class="modal">
  <button class="x" id="modalX">✕</button>
@@ -623,6 +671,10 @@ footer{color:var(--mut);font-size:13px;margin:34px 0 10px;text-align:center}
   <button class="go" id="authSubmit" type="submit">Sign Up</button>
   <div class="authswitch" id="authSwitch"></div>
  </form>
+ <div class="gwrap" id="googleWrap" style="display:none">
+  <div class="gdiv">or</div>
+  <div id="googleBtn"></div>
+ </div>
 </div></div>
 <div class="overlay" id="payOverlay"><div class="modal" style="max-width:480px">
  <button class="x" id="payX">✕</button>
@@ -632,7 +684,7 @@ footer{color:var(--mut);font-size:13px;margin:34px 0 10px;text-align:center}
  <div class="payopts" id="payBody"></div>
 </div></div>
 <script>
-const ST_LIVE=__LIVE__;const ST_UPI="__UPI_ID__";
+const ST_LIVE=__LIVE__;const ST_UPI="__UPI_ID__";const ST_GOOGLE_ID="__GOOGLE_CLIENT_ID__";
 const ICONS={idcard:'🪪',badge:'🏷️',lanyard:'🎗️',cards:'🗂️',flower:'🌸',tooth:'🦷',solar:'☀️',truck:'🚚',photo:'🖼️',cat:'🐱',mountain:'⛰️',abstract:'🎨',video:'🎬',ev:'🔌',phone:'📱'};
 const POPULAR=['business','technology','nature','background','people','food','travel','abstract','education','lifestyle'];
 const $=id=>document.getElementById(id);
@@ -933,14 +985,18 @@ function renderAuth(){
    '<span class="planchip">'+esc(u.plan)+'</span>'+
    '<button class="btn" id="logoutBtn" type="button">Logout</button></span>';
   $('logoutBtn').onclick=async()=>{
-   await fetch('/api/logout',{method:'POST'});await fetchMe();
+   await fetch('/api/logout',{method:'POST'});
+   if(window.google&&google.accounts&&google.accounts.id)google.accounts.id.disableAutoSelect();
+   await fetchMe();
    openModal('👋','Logged out','You have been logged out.','','OK',()=>{});
   };
  }else{
-  area.innerHTML='<button class="btn" id="loginBtn" type="button">Login</button> '+
+  area.innerHTML=(ST_GOOGLE_ID?'<span id="googleHeaderBtn"></span> ':'')+
+   '<button class="btn" id="loginBtn" type="button">Login</button> '+
    '<button class="btn orange" id="signupBtn" type="button">Sign Up</button>';
   $('loginBtn').onclick=()=>openAuth('login');
   $('signupBtn').onclick=()=>openAuth('signup');
+  initGoogle();
  }
 }
 async function fetchMe(){
@@ -972,18 +1028,131 @@ $('authForm').addEventListener('submit',async e=>{
    body:JSON.stringify({email:$('authEmail').value.trim(),password:$('authPass').value})});
   const d=await r.json();
   if(!r.ok){$('authErr').textContent=d.error||'Something went wrong. Try again.';return}
-  $('authOverlay').classList.remove('show');
-  await fetchMe();
-  if(pendingPlanAfterAuth){const p=pendingPlanAfterAuth;pendingPlanAfterAuth=null;
-   selectPlan(p);startCheckout(p);return}
-  openModal('✅',authMode==='signup'?'Account created':'Welcome back',
-   'You are on the '+(me.user?me.user.plan:'free')+' plan.','','Start searching',
-   ()=>window.scrollTo({top:0,behavior:'smooth'}));
+  await afterAuth(authMode==='signup'?'Account created':'Welcome back');
  }catch(err){$('authErr').textContent='Network error. Try again.'}
  finally{btn.disabled=false}
 });
+async function afterAuth(title){
+ $('authOverlay').classList.remove('show');
+ await fetchMe();
+ if(pendingPlanAfterAuth){const p=pendingPlanAfterAuth;pendingPlanAfterAuth=null;
+  selectPlan(p);startCheckout(p);return}
+ openModal('✅',title,'You are on the '+(me.user?me.user.plan:'free')+' plan.','',
+  'Start searching',()=>window.scrollTo({top:0,behavior:'smooth'}));
+}
+async function handleGoogleCredential(resp){
+ $('authErr').textContent='';
+ try{
+  const r=await fetch('/api/auth/google',{method:'POST',
+   headers:{'Content-Type':'application/json'},
+   body:JSON.stringify({credential:resp&&resp.credential})});
+  const d=await r.json();
+  if(!r.ok){const msg=d.error||'Google login failed. Try again.';
+   if($('authOverlay').classList.contains('show'))$('authErr').textContent=msg;
+   else openModal('⚠️','Google login failed',msg,'','OK',()=>{});
+   return}
+  await afterAuth(d.created?'Account created':'Welcome back');
+ }catch(err){$('authErr').textContent='Network error. Try again.'}
+}
+let googleReady=false;
+function initGoogle(){
+ if(!ST_GOOGLE_ID){$('googleWrap').style.display='none';return}
+ $('googleWrap').style.display='grid';
+ if(!(window.google&&google.accounts&&google.accounts.id))return;
+ if(!googleReady){
+  google.accounts.id.initialize({client_id:ST_GOOGLE_ID,
+   callback:handleGoogleCredential,auto_select:false});
+  googleReady=true;
+ }
+ const opts={type:'standard',theme:'outline',size:'large',shape:'pill',
+  text:'continue_with',logo_alignment:'left'};
+ const mb=$('googleBtn');
+ if(mb&&!mb.hasChildNodes())google.accounts.id.renderButton(mb,{...opts,width:320});
+ const hb=$('googleHeaderBtn');
+ if(hb&&!hb.hasChildNodes())
+  google.accounts.id.renderButton(hb,{...opts,size:'medium',text:'signin',width:190});
+}
+window.onGoogleLibraryLoad=initGoogle;
+let googleTries=0;
+const googleTimer=setInterval(()=>{initGoogle();
+ if(googleReady||++googleTries>40||!ST_GOOGLE_ID)clearInterval(googleTimer)},250);
 renderRecent();renderSaved();emptyState();fetchMe();
 </script></body></html>"""
+
+def legal_page(title, sections):
+    body = "".join(f"<h2>{h}</h2><p>{p}</p>" for h, p in sections)
+    return f"""<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{title} — Stock Tracker</title>
+<meta name="description" content="{title} for Stock Tracker, the Adobe Stock download tracker for contributors.">
+<style>
+*{{box-sizing:border-box;margin:0;padding:0}}
+body{{font-family:system-ui,-apple-system,'Segoe UI',Roboto,sans-serif;background:#f4f6fb;color:#0b1e3a;line-height:1.65}}
+header{{background:#071a3d;color:#fff;padding:16px 20px}}
+header a{{color:#fff;text-decoration:none;font-weight:800;font-size:19px}}
+header a span{{color:#ff5a00}}
+main{{max-width:760px;margin:0 auto;padding:34px 20px 50px}}
+h1{{font-size:31px;margin-bottom:6px}}
+.updated{{color:#43597a;font-size:14px;margin-bottom:24px}}
+h2{{font-size:19px;margin:24px 0 6px}}
+p{{color:#24365a}}
+a{{color:#ff5a00;font-weight:700}}
+.back{{display:inline-block;margin-top:34px;background:#ff5a00;color:#fff;text-decoration:none;
+padding:12px 24px;border-radius:999px;font-weight:700}}
+footer{{text-align:center;color:#43597a;font-size:13px;padding:0 20px 30px}}
+</style></head><body>
+<header><a href="/">📈 Stock <span>Tracker</span></a></header>
+<main><h1>{title}</h1><p class="updated">Last updated: 22 December 2026</p>
+{body}
+<a class="back" href="/">← Back to Stock Tracker</a></main>
+<footer>Stock Tracker — built for stock contributors. ·
+<a href="/privacy">Privacy Policy</a> · <a href="/terms">Terms of Service</a></footer>
+</body></html>"""
+
+PRIVACY = legal_page("Privacy Policy", [
+    ("What we collect",
+     "When you create an account we store your email address and a securely hashed password "
+     "(we never store your plain password). If you use Login with Google, we receive your "
+     "Google account email address from Google to create and sign in to your account."),
+    ("Searches and saved items",
+     "We keep a count of your daily searches to apply your plan limit, and your recent "
+     "searches and saved items are stored in your own browser so you can find them again."),
+    ("Payments",
+     "Paid plans are confirmed manually. When you pay by UPI or PayPal, we only record "
+     "which plan you selected and activate it after we confirm the payment was received. "
+     "We never see or store your card, bank, or UPI PIN details."),
+    ("What we do not do",
+     "We do not sell your data. We do not share your email address with advertisers."),
+    ("Contact",
+     'Questions about your data, or want your account deleted? Email us at '
+     '<a href="mailto:mdsalium82@gmail.com">mdsalium82@gmail.com</a> and we will help.'),
+])
+
+TERMS = legal_page("Terms of Service", [
+    ("The service",
+     "Stock Tracker is an analytics tool for stock contributors. It helps you research "
+     "keywords, download counts, and niches so you can decide what to create and upload."),
+    ("Data accuracy",
+     "Download numbers and other figures come from third-party data sources and are "
+     "provided for research only. Accuracy is not guaranteed, numbers can change or be "
+     "delayed, and past downloads do not guarantee future sales. Always use your own "
+     "judgement before investing time in a niche."),
+    ("Plans",
+     "Free: 2 searches per day. Starter: 20 searches per day. Pro: unlimited searches "
+     "with extra features. Paid plans run for the period shown at checkout and activate "
+     "after payment confirmation."),
+    ("Fair use",
+     "Please do not abuse the service, try to bypass plan limits, scrape the site in "
+     "bulk, or resell access to your account. We may suspend accounts that do."),
+    ("Refunds",
+     'If something goes wrong with a paid plan, contact us at '
+     '<a href="mailto:mdsalium82@gmail.com">mdsalium82@gmail.com</a> within 7 days of '
+     "payment and we will review your case for a refund or plan fix."),
+    ("Contact",
+     'For any question about these terms, email '
+     '<a href="mailto:mdsalium82@gmail.com">mdsalium82@gmail.com</a>.'),
+])
 
 def render_page():
     live = bool(APIFY_TOKEN)
@@ -993,7 +1162,9 @@ def render_page():
                  "Live Adobe Stock data." if live else
                  "Download numbers shown are sample data until live data is connected.")
         .replace("__LIVE__", "true" if live else "false")
-        .replace("__UPI_ID__", re.sub(r"[^A-Za-z0-9@._-]", "", UPI_ID)))
+        .replace("__UPI_ID__", re.sub(r"[^A-Za-z0-9@._-]", "", UPI_ID))
+        .replace("__GOOGLE_CLIENT_ID__",
+                 re.sub(r"[^A-Za-z0-9._-]", "", GOOGLE_CLIENT_ID)))
 
 class H(BaseHTTPRequestHandler):
     def _send(self, code, body, ctype, headers=None):
@@ -1048,7 +1219,8 @@ class H(BaseHTTPRequestHandler):
             self._send(200, render_page(), "text/html; charset=utf-8")
         elif u.path == "/health":
             self._json(200, {"ok": True, "source": "live" if APIFY_TOKEN else "sample",
-                             "accounts": "supabase" if (SUPABASE_URL and SUPABASE_SERVICE_KEY) else "local"})
+                             "accounts": "supabase" if (SUPABASE_URL and SUPABASE_SERVICE_KEY) else "local",
+                             "google_login": bool(GOOGLE_CLIENT_ID)})
         elif u.path == "/api/me":
             user = self.current_user()
             self._json(200, {"user": public_user(user),
@@ -1056,6 +1228,10 @@ class H(BaseHTTPRequestHandler):
                              "live": bool(APIFY_TOKEN)})
         elif u.path == "/api/search":
             self._search(qs)
+        elif u.path == "/privacy":
+            self._send(200, PRIVACY, "text/html; charset=utf-8")
+        elif u.path == "/terms":
+            self._send(200, TERMS, "text/html; charset=utf-8")
         elif u.path == "/robots.txt":
             self._send(200, "User-agent: *\nAllow: /\n", "text/plain")
         else:
@@ -1104,6 +1280,8 @@ class H(BaseHTTPRequestHandler):
         body = self._read_json()
         if u.path in ("/api/signup", "/api/login"):
             return self._auth(u.path, body)
+        if u.path == "/api/auth/google":
+            return self._auth_google(body)
         if u.path == "/api/plan/select":
             return self._plan_select(body)
         self._send(404, "Not found", "text/plain")
@@ -1134,11 +1312,46 @@ class H(BaseHTTPRequestHandler):
             return self._json(200, {"ok": True, "user": public_user(user)},
                               [self._session_cookie(email)])
         # login
+        if existing and not (existing.get("password_hash") or ""):
+            return self._json(401, {"error": "This account uses Login with Google."})
         if not existing or not verify_password(pw, existing.get("password_hash") or ""):
             return self._json(401, {"error": "Wrong email or password."})
         if email == OWNER_EMAIL and effective_plan(existing) != "pro":
             existing = user_update(email, {"plan": "pro"}) or existing
         return self._json(200, {"ok": True, "user": public_user(existing)},
+                          [self._session_cookie(email)])
+
+    def _auth_google(self, body):
+        if not GOOGLE_CLIENT_ID:
+            return self._json(503, {"error": "Google login is not configured yet."})
+        credential = body.get("credential")
+        if not credential:
+            return self._json(400, {"error": "Missing Google credential."})
+        try:
+            email = verify_google_credential(credential)
+        except ValueError:
+            return self._json(401, {"error": "Google login could not be verified. Try again."})
+        try:
+            existing = user_get(email)
+        except Exception as e:
+            return self._json(500, {"error": f"Account storage error: {e}"})
+        created = False
+        if not existing:
+            existing = {"email": email, "password_hash": "",
+                        "auth_provider": "google",
+                        "plan": "pro" if email == OWNER_EMAIL else "free",
+                        "plan_expires": None, "pending_plan": None,
+                        "searches_date": _today(), "searches_count": 0,
+                        "created_at": datetime.now(timezone.utc).isoformat()}
+            try:
+                user_create(existing)
+            except Exception as e:
+                return self._json(500, {"error": f"Could not create account: {e}"})
+            created = True
+        elif email == OWNER_EMAIL and effective_plan(existing) != "pro":
+            existing = user_update(email, {"plan": "pro"}) or existing
+        return self._json(200, {"ok": True, "created": created,
+                                "user": public_user(existing)},
                           [self._session_cookie(email)])
 
     def _plan_select(self, body):

@@ -22,3 +22,5 @@ services:
         value: mdsalium82@gmail.com
       - key: PAYPAL_EMAIL
         value: mdsalium82@gmail.com
+      - key: GOOGLE_CLIENT_ID
+        sync: false
