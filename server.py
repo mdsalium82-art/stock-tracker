@@ -347,13 +347,60 @@ def _normalize_item(it):
         months = max((datetime.now() - up_dt).days / 30.44, 1)
         per_month = round(downloads / months)
     contributor = _first(it, ["contributor", "author", "creator", "artist",
-                               "contributorName", "authorName"], "—")
+                               "contributorName", "authorName", "creatorName"], "—")
+    contributor_obj = contributor if isinstance(contributor, dict) else {}
     if isinstance(contributor, dict):
         contributor = contributor.get("name") or contributor.get("username") or "—"
-    thumb = _first(it, ["thumbnailUrl", "thumbnail", "imageUrl", "previewUrl",
-                         "image", "preview"], "")
-    if isinstance(thumb, dict):
-        thumb = thumb.get("url") or thumb.get("src") or ""
+    contributor_id = _first(it, ["authorId", "contributorId", "creatorId",
+                                   "author_id", "contributor_id", "creator_id"], "")
+    if not contributor_id and contributor_obj:
+        contributor_id = (contributor_obj.get("id") or contributor_obj.get("authorId")
+                          or contributor_obj.get("contributorId")
+                          or contributor_obj.get("creatorId") or "")
+    contributor_id = str(contributor_id or "").strip()
+    contributor_url = _first(it, ["authorUrl", "contributorUrl", "creatorUrl",
+                                     "author_url", "contributor_url",
+                                     "creator_url"], "")
+    if not contributor_url and contributor_obj:
+        contributor_url = (contributor_obj.get("url") or contributor_obj.get("authorUrl")
+                           or contributor_obj.get("contributorUrl")
+                           or contributor_obj.get("creatorUrl") or "")
+    contributor_url = str(contributor_url or "").strip()
+    if contributor_url and not contributor_url.startswith("http"):
+        contributor_url = ""
+    if not contributor_url and contributor_id:
+        from urllib.parse import quote as _q
+        contributor_url = "https://stock.adobe.com/contributor/" + _q(contributor_id, safe="")
+    def _url_of(v):
+        if isinstance(v, dict):
+            return v.get("url") or v.get("src") or v.get("href") or ""
+        if isinstance(v, list):
+            for x in v:
+                u = _url_of(x)
+                if u:
+                    return u
+            return ""
+        return str(v or "")
+    def _is_video_url(u):
+        return str(u).split("?")[0].split("#")[0].lower().endswith(
+            (".mp4", ".webm", ".mov", ".m4v"))
+    typ = _norm_type(_first(it, ["contentType", "type", "assetType",
+                                  "mediaType", "content_type"], "vector"))
+    preview = _url_of(_first(it, ["previewUrl", "videoUrl", "preview_url",
+                                   "mp4Url", "videoPreviewUrl", "video_preview",
+                                   "previewVideo", "renditionUrl", "previews",
+                                   "renditions"], ""))
+    thumb = _url_of(_first(it, ["thumbnailUrl", "thumbnail", "imageUrl",
+                                 "image", "posterUrl", "poster"], ""))
+    if _is_video_url(thumb):  # thumbnail field actually holds the video
+        preview = preview or thumb
+        thumb = ""
+    if preview and not _is_video_url(preview) and typ != "video":
+        # previewUrl is just a still image for non-video assets
+        thumb = thumb or preview
+        preview = ""
+    if not str(preview).startswith("http"):
+        preview = ""
     kw = _first(it, ["keywords", "tags"], "")
     if isinstance(kw, list):
         kw = " ".join(str(x.get("name", x)) if isinstance(x, dict) else str(x) for x in kw)
@@ -361,17 +408,18 @@ def _normalize_item(it):
                           "generativeAI", "is_ai", "aiGenerated"], False)
     return dict(
         title=str(_first(it, ["title", "name", "caption"], "Untitled")),
-        type=_norm_type(_first(it, ["contentType", "type", "assetType",
-                                     "mediaType", "content_type"], "vector")),
+        type=typ,
         downloads=downloads, per_month=per_month,
-        contributor=str(contributor), uploaded=uploaded,
+        contributor=str(contributor), contributor_id=contributor_id,
+        contributor_url=contributor_url, uploaded=uploaded,
         icon="idcard", keywords=str(kw),
         ai=ai_val is True or str(ai_val).lower() in ("true", "yes", "1", "ai"),
         featured=bool(_first(it, ["featured", "isFeatured"], False)),
         asset_id=str(_first(it, ["assetId", "id"], "")),
         url=str(_first(it, ["url", "assetUrl", "pageUrl"], "")),
         thumbnail=str(thumb) if str(thumb).startswith("http") else "",
-        thumbnailUrl=str(thumb) if str(thumb).startswith("http") else "")
+        thumbnailUrl=str(thumb) if str(thumb).startswith("http") else "",
+        previewUrl=preview)
 
 PER_PAGE = 100
 MAX_PAGE = 5
@@ -507,7 +555,15 @@ body.dark .radios button.on{background:var(--orange)}
 .card{background:var(--card);border:1px solid var(--line);border-radius:16px;overflow:hidden;box-shadow:0 2px 10px rgba(11,30,58,.05)}
 .thumb{height:150px;background:linear-gradient(135deg,#eef3fb,#fdf1e7);display:grid;place-items:center;position:relative}
 body.dark .thumb{background:linear-gradient(135deg,#16294f,#3a2a1a)}
-.thumb img{width:100%;height:100%;object-fit:cover}
+.thumb img,.thumb video{width:100%;height:100%;object-fit:cover}
+.thumb video{cursor:pointer;background:#000}
+.playbtn{position:absolute;top:50%;left:50%;transform:translate(-50%,-50%);width:52px;height:52px;border-radius:50%;border:0;background:rgba(11,30,58,.72);color:#fff;font-size:20px;cursor:pointer;display:grid;place-items:center;transition:opacity .2s;z-index:2}
+.thumb.playing .playbtn{opacity:0;pointer-events:none}
+a.playbtn{text-decoration:none}
+.body h3 a{color:inherit;text-decoration:none}
+.body h3 a:hover{text-decoration:underline;color:var(--orange)}
+.adobe{display:inline-block;margin-top:10px;font-size:13px;font-weight:700;color:var(--orange);text-decoration:none}
+.adobe:hover{text-decoration:underline}
 .type{position:absolute;top:12px;left:12px;background:#fff;border:1px solid #c9d6ee;color:#1d4ed8;font-size:12px;font-weight:700;padding:3px 10px;border-radius:8px;text-transform:capitalize}
 .ai{position:absolute;top:12px;right:52px;background:#fff;border-radius:8px;font-size:12px;font-weight:700;padding:3px 9px;color:#c2410c}
 .heart{position:absolute;top:9px;right:10px;width:34px;height:34px;border-radius:50%;border:1px solid var(--line);background:#fff;font-size:16px;cursor:pointer;color:#94a7c4;line-height:1}
@@ -517,6 +573,8 @@ body.dark .thumb{background:linear-gradient(135deg,#16294f,#3a2a1a)}
 .pm{color:var(--mut);font-size:13.5px;margin:2px 0 12px}
 .meta{display:flex;justify-content:space-between;align-items:center;border-top:1px solid var(--line);padding-top:12px;font-size:13px;color:var(--mut)}
 .meta b{display:block;font-size:13.5px;color:var(--ink)}
+.meta b a{color:inherit;text-decoration:none}
+.meta b a:hover{text-decoration:underline;color:var(--orange)}
 .empty{grid-column:1/-1;text-align:center;color:var(--mut);padding:44px 14px;background:var(--card);border-radius:16px;border:1px dashed var(--line)}
 .empty h3{color:var(--ink);margin-bottom:6px}
 .panel{background:var(--card);border:1px solid var(--line);border-radius:18px;padding:20px;margin-top:22px;display:none}
@@ -924,7 +982,7 @@ function toggleSave(i,btn){
  let saved=savedList();
  if(isSaved(a)){saved=saved.filter(s=>!(s.title===a.title&&s.contributor===a.contributor));
   btn.classList.remove('on');btn.textContent='♡';}
- else{saved.unshift({title:a.title,contributor:a.contributor,downloads:a.downloads,
+ else{saved.unshift({title:a.title,contributor:a.contributor,contributor_url:a.contributor_url||'',downloads:a.downloads,
    per_month:a.per_month,uploaded:a.uploaded,type:a.type});
   btn.classList.add('on');btn.textContent='♥';}
  store.set('saved',saved);renderSaved();
@@ -935,12 +993,14 @@ function renderSaved(){
  if(!saved.length){box.innerHTML='<p style="color:var(--mut)">Nothing saved yet. Tap the heart on any result card.</p>';return}
  if(savedTab==='images'){
   box.innerHTML=saved.map(s=>'<div class="savedrow"><span><b>'+esc(s.title)+'</b><br><small>'+
-   esc(s.contributor)+' · Uploaded: '+esc(s.uploaded)+' · '+esc(s.type)+'</small></span>'+
+   (s.contributor_url?'<a href="'+esc(s.contributor_url)+'" target="_blank" rel="noopener">'+esc(s.contributor)+'</a>':esc(s.contributor))+
+   ' · Uploaded: '+esc(s.uploaded)+' · '+esc(s.type)+'</small></span>'+
    '<b>'+fmt(s.downloads)+' downloads</b></div>').join('');
  }else{
-  const by={};saved.forEach(s=>{by[s.contributor]=(by[s.contributor]||0)+1});
-  box.innerHTML=Object.entries(by).map(([name,n])=>'<div class="savedrow"><span><b>'+
-   esc(name)+'</b></span><small>'+n+' saved image'+(n>1?'s':'')+'</small></div>').join('');
+  const by={};saved.forEach(s=>{const k=s.contributor;by[k]=by[k]||{n:0,url:s.contributor_url||''};by[k].n++});
+  box.innerHTML=Object.entries(by).map(([name,v])=>'<div class="savedrow"><span><b>'+
+   (v.url?'<a href="'+esc(v.url)+'" target="_blank" rel="noopener">'+esc(name)+'</a>':esc(name))+
+   '</b></span><small>'+v.n+' saved image'+(v.n>1?'s':'')+'</small></div>').join('');
  }
 }
 $('savedBtn').onclick=()=>{const p=$('savedPanel');p.classList.toggle('show');
@@ -989,17 +1049,48 @@ async function run(countUsage,keepPage){
  $('sComp').textContent=d.results.length>12?'High':d.results.length>5?'Medium':'Low';
  $('grid').innerHTML=d.results.length?d.results.map((a,i)=>{
   const on=isSaved(a);
-  return '<article class="card"><div class="thumb">'+
-   ((a.thumbnailUrl||a.thumbnail)?'<img src="'+esc(a.thumbnailUrl||a.thumbnail)+'" alt="">':'<span style="font-size:64px">'+(ICONS[a.icon]||'🪪')+'</span>')+
+  const thumb=a.thumbnailUrl||a.thumbnail||'';
+  const isVid=a.type==='video'||/\.(mp4|webm|mov|m4v)(\?|#|$)/i.test(a.previewUrl||thumb);
+  const vidSrc=a.previewUrl||(isVid&&/\.(mp4|webm|mov|m4v)(\?|#|$)/i.test(thumb)?thumb:'');
+  const poster=thumb&&thumb!==vidSrc?thumb:'';
+  let media;
+  if(vidSrc){
+   media='<video class="preview" muted loop playsinline preload="metadata" src="'+esc(vidSrc)+'"'+(poster?' poster="'+esc(poster)+'"':'')+'></video>'+
+    '<button type="button" class="playbtn" aria-label="Play preview">▶</button>';
+  }else{
+   const still=poster?'<img src="'+esc(poster)+'" alt="">':'<span style="font-size:64px">'+(ICONS[a.icon]||'🪪')+'</span>';
+   const linked=a.url?'<a href="'+esc(a.url)+'" target="_blank" rel="noopener" style="display:contents">'+still+'</a>':still;
+   media=linked+(isVid?(a.url?'<a class="playbtn" href="'+esc(a.url)+'" target="_blank" rel="noopener" aria-label="View video on Adobe">▶</a>':'<span class="playbtn">▶</span>'):'');
+  }
+  const title=a.url?'<a href="'+esc(a.url)+'" target="_blank" rel="noopener">'+esc(a.title)+'</a>':esc(a.title);
+  const contrib=a.contributor_url?'<a href="'+esc(a.contributor_url)+'" target="_blank" rel="noopener" title="View contributor profile">'+esc(a.contributor)+'</a>':esc(a.contributor);
+  return '<article class="card"><div class="thumb">'+media+
    '<span class="type">'+esc(a.type)+'</span>'+(a.ai?'<span class="ai">● AI</span>':'')+
    '<button type="button" class="heart'+(on?' on':'')+'" data-i="'+i+'" title="Save">'+(on?'♥':'♡')+'</button></div>'+
-   '<div class="body"><h3>'+esc(a.title)+'</h3>'+
+   '<div class="body"><h3>'+title+'</h3>'+
    '<div class="dl">'+fmt(a.downloads)+' <span>downloads</span></div>'+
    '<div class="pm">'+fmt(a.per_month)+' / month</div>'+
-   '<div class="meta"><span><b>'+esc(a.contributor)+'</b>Uploaded: '+esc(a.uploaded)+'</span>'+
-   '<span style="text-transform:capitalize">'+esc(a.type)+'</span></div></div></article>';
+   '<div class="meta"><span><b>'+contrib+'</b>Uploaded: '+esc(a.uploaded)+'</span>'+
+   '<span style="text-transform:capitalize">'+esc(a.type)+'</span></div>'+
+   (a.url?'<a class="adobe" href="'+esc(a.url)+'" target="_blank" rel="noopener">View on Adobe ↗</a>':'')+
+   '</div></article>';
  }).join('')
  :'<div class="empty"><h3>No results found</h3><p>Try another keyword, e.g. “wedding”, “dental”, “solar”, or clear the AI / content-type filters.</p></div>';
+ bindVideos();
+}
+function bindVideos(){
+ document.querySelectorAll('#grid .thumb video.preview').forEach(v=>{
+  const box=v.closest('.thumb');
+  const play=()=>{document.querySelectorAll('#grid video.preview').forEach(o=>{if(o!==v){o.pause();o.closest('.thumb').classList.remove('playing')}});
+   v.play().then(()=>box.classList.add('playing')).catch(()=>{})};
+  const pause=()=>{v.pause();box.classList.remove('playing')};
+  box.addEventListener('mouseenter',play);
+  box.addEventListener('mouseleave',pause);
+  const toggle=e=>{e.preventDefault();e.stopPropagation();v.paused?play():pause()};
+  v.addEventListener('click',toggle);
+  const btn=box.querySelector('button.playbtn');
+  if(btn)btn.addEventListener('click',toggle);
+ });
 }
 $('f').addEventListener('submit',e=>{e.preventDefault();run(true)});
 $('prevPage').onclick=()=>{if(page>1){page--;run(false,true);$('grid').scrollIntoView({behavior:'smooth'})}};
