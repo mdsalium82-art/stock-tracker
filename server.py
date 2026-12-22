@@ -55,6 +55,10 @@ def _google_tokeninfo(credential):
 
 def verify_google_credential(credential, fetcher=None):
     """Return verified email or raise ValueError. fetcher injectable for tests."""
+    return verify_google_profile(credential, fetcher)["email"]
+
+def verify_google_profile(credential, fetcher=None):
+    """Return {email,name,picture} from verified tokeninfo or raise ValueError."""
     if not GOOGLE_CLIENT_ID:
         raise ValueError("not_configured")
     if not credential or not isinstance(credential, str):
@@ -80,7 +84,11 @@ def verify_google_credential(credential, fetcher=None):
     email = str(info.get("email") or "").strip().lower()
     if not re.match(r"^[^@\s]+@[^@\s]+\.[^@\s]+$", email):
         raise ValueError("invalid_email")
-    return email
+    name = str(info.get("name") or "").strip()[:120]
+    picture = str(info.get("picture") or "").strip()[:500]
+    if not picture.startswith("https://"):
+        picture = ""
+    return {"email": email, "name": name, "picture": picture}
 
 # ---- signed tokens (session + guest usage cookie) ----
 def _b64e(b): return base64.urlsafe_b64encode(b).decode().rstrip("=")
@@ -140,10 +148,16 @@ def user_get(email):
         return _local_load().get(email)
 
 _SB_COLS = {"email", "password_hash", "plan", "plan_expires", "pending_plan",
-            "searches_date", "searches_count", "created_at", "disabled"}
+            "searches_date", "searches_count", "created_at", "disabled",
+            "name", "picture"}
 def user_create(user):
     if SUPABASE_URL and SUPABASE_SERVICE_KEY:
-        _sb("POST", "stock_users", {k: v for k, v in user.items() if k in _SB_COLS})
+        row = {k: v for k, v in user.items() if k in _SB_COLS}
+        try:
+            _sb("POST", "stock_users", row)
+        except Exception:
+            _sb("POST", "stock_users",
+                {k: v for k, v in row.items() if k not in ("name", "picture")})
     else:
         with _lock:
             users = _local_load(); users[user["email"]] = user; _local_save(users)
@@ -152,8 +166,12 @@ def user_create(user):
 def user_update(email, fields):
     email = email.lower()
     if SUPABASE_URL and SUPABASE_SERVICE_KEY:
-        rows = _sb("PATCH", "stock_users?email=eq." + urllib.parse.quote(email),
-                   {k: v for k, v in fields.items() if k in _SB_COLS})
+        row = {k: v for k, v in fields.items() if k in _SB_COLS}
+        try:
+            rows = _sb("PATCH", "stock_users?email=eq." + urllib.parse.quote(email), row)
+        except Exception:
+            rows = _sb("PATCH", "stock_users?email=eq." + urllib.parse.quote(email),
+                       {k: v for k, v in row.items() if k not in ("name", "picture")})
         return rows[0] if rows else None
     with _lock:
         users = _local_load()
@@ -198,7 +216,12 @@ def public_user(user):
     if not user:
         return None
     plan = effective_plan(user)
-    return {"email": user["email"], "plan": plan,
+    return {"email": user["email"],
+            "name": (str(user.get("name") or "").strip()
+                     or user["email"].split("@")[0]),
+            "picture": (str(user.get("picture") or "")
+                        if str(user.get("picture") or "").startswith("https://") else ""),
+            "plan": plan,
             "plan_expires": user.get("plan_expires"),
             "pending_plan": user.get("pending_plan"),
             "searches_used_today": usage_of(user),
@@ -781,6 +804,18 @@ body.dark .ostat{background:#16294d}body.dark .opending{background:#2a2410}
 .selectbar .go{padding:0 34px}
 .userchip{display:flex;gap:8px;align-items:center;font-size:14px;font-weight:600}
 .userchip .planchip{background:var(--soft);border:1px solid var(--line);border-radius:999px;padding:4px 11px;font-size:12.5px;text-transform:capitalize}
+.profilewrap{position:relative}
+.avatarbtn{width:44px;height:44px;border-radius:50%;border:2px solid var(--orange);background:var(--orange);color:#fff;font-weight:800;font-size:18px;cursor:pointer;padding:0;overflow:hidden;display:grid;place-items:center;flex:none}
+.avatarbtn img{width:100%;height:100%;object-fit:cover;display:block}
+.profilemenu{position:absolute;right:0;top:calc(100% + 10px);width:min(300px,90vw);background:var(--card);color:var(--ink);border:1px solid var(--line);border-radius:16px;box-shadow:0 16px 44px rgba(4,14,34,.22);padding:14px;display:none;z-index:60;text-align:left}
+.profilemenu.show{display:block}
+.profilehead2{display:flex;gap:12px;align-items:center;padding-bottom:12px;border-bottom:1px solid var(--line);margin-bottom:8px;min-width:0}
+.profilehead2 .avatarbtn{width:52px;height:52px;font-size:21px;cursor:default}
+.profilehead2 .pname{font-weight:800;font-size:16px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.profilehead2 .pemail{color:var(--mut);font-size:13.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.profilehead2 .planchip{display:inline-block;background:#fff3e8;color:#c2410c;border:1px solid #fed7aa;border-radius:999px;padding:2px 10px;font-size:12px;font-weight:800;text-transform:capitalize;margin-top:5px}
+.profilemenu .pitem{display:flex;width:100%;gap:10px;align-items:center;border:0;background:none;color:var(--ink);padding:11px 10px;border-radius:10px;font-size:15px;font-weight:600;cursor:pointer;text-align:left}
+.profilemenu .pitem:hover{background:var(--soft)}
 .authform{display:grid;gap:12px;text-align:left;margin-top:6px}
 .authform label{font-size:13px;font-weight:700;color:var(--mut)}
 .authform input{width:100%;background:var(--bg);color:var(--ink);border:1px solid var(--line);border-radius:12px;padding:14px;font-size:16px;margin-top:5px}
@@ -828,7 +863,7 @@ body.dark .lbmedia{background:#16294f}
 .grid{grid-template-columns:1fr!important}.card{width:100%;min-width:0}
 .topin{padding:10px 13px;gap:10px}.logo{font-size:18px}
 .pillnav{order:3;width:100%;overflow-x:auto;flex-wrap:nowrap}.pillnav button{white-space:nowrap;padding:8px 12px}
-.right{margin-left:0;flex-wrap:wrap}.btn{padding:9px 14px}
+.right{margin-left:auto;flex-wrap:wrap;justify-content:flex-end}.btn{padding:9px 14px}
 .bar .in{flex:1 1 100%;min-width:0}.count{margin-left:0;width:100%}
 .go{flex:1}.ghost{flex:1;justify-content:center}
 .filters{gap:14px}.f{flex:1 1 140px}.f select{width:100%}.radios{flex-wrap:wrap}
@@ -840,18 +875,15 @@ body.dark .lbmedia{background:#16294f}
  <a class="logo" href="/"><span class="mark">📈</span>Stock Tracker</a>
  <nav class="pillnav" id="pillnav">
   <button class="on" data-nav="search">🔍 Search</button>
-  <button data-nav="pro" data-feature="Trending">🔥 Trending <span class="pro">PRO</span></button>
+  <button data-nav="trending">🔥 Trending</button>
   <button data-nav="portfolio">💼 Portfolio</button>
   <button data-nav="pro" data-feature="Heat Map">▦ Heat Map <span class="pro">PRO</span></button>
   <button data-nav="tools">🛠 Tools</button>
   <button data-nav="blog">✎ Blog</button>
  </nav>
  <div class="right">
-  <span id="authArea"></span>
-  <button class="btn orange" id="ownerBtn" type="button" style="display:none">👑 Owner</button>
-  <button class="btn" id="dashBtn">Dashboard</button>
   <button class="btn orange" id="upgradeBtn">UPGRADE</button>
-  <button class="btn icon" id="darkBtn" title="Dark mode">🌙</button>
+  <span id="authArea"></span>
  </div>
 </div></header>
 <main>
@@ -903,6 +935,11 @@ body.dark .lbmedia{background:#16294f}
   <div class="stat"><small>Top downloads</small><div class="n" id="sTop">—</div></div>
   <div class="stat"><small>Avg per month</small><div class="n" id="sAvg">—</div></div>
   <div class="stat"><small>Competition</small><div class="n" id="sComp">—</div></div>
+ </section>
+ <section class="panel" id="trendingPanel">
+  <h2>🔥 Trending Topics</h2>
+  <p style="color:var(--mut);margin-bottom:6px">Tap a topic to see its most downloaded assets. Below: <b>Trending now</b> — top downloaded right now.</p>
+  <div class="chips" id="trendChips" style="margin-top:10px"></div>
  </section>
  <section class="panel" id="portfolioPanel">
   <h2>💼 Portfolio Tracker</h2>
@@ -1026,6 +1063,10 @@ body.dark .lbmedia{background:#16294f}
 const ST_LIVE=__LIVE__;const ST_UPI="__UPI_ID__";const ST_GOOGLE_ID="__GOOGLE_CLIENT_ID__";
 const ICONS={idcard:'🪪',badge:'🏷️',lanyard:'🎗️',cards:'🗂️',flower:'🌸',tooth:'🦷',solar:'☀️',truck:'🚚',photo:'🖼️',cat:'🐱',mountain:'⛰️',abstract:'🎨',video:'🎬',ev:'🔌',phone:'📱'};
 const POPULAR=['business','technology','nature','background','people','food','travel','abstract','education','lifestyle'];
+const TRENDING=[['💼','business icon'],['🤖','ai technology'],['💍','wedding'],['🦷','dental'],
+ ['☀️','solar energy'],['🚚','transport'],['🍔','food'],['✈️','travel'],['💰','finance'],
+ ['🎓','education'],['🏥','health'],['🌿','nature background'],['🪪','id card icon'],
+ ['📱','social media'],['🏠','real estate'],['⚽','sports']];
 const $=id=>document.getElementById(id);
 const fmt=n=>Number(n||0).toLocaleString('en-US');
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -1035,10 +1076,11 @@ const store={
  set(k,v){try{localStorage.setItem('st_'+k,JSON.stringify(v))}catch(e){}}
 };
 if(store.get('dark',false))document.body.classList.add('dark');
-$('darkBtn').textContent=document.body.classList.contains('dark')?'☀️':'🌙';
-$('darkBtn').onclick=()=>{document.body.classList.toggle('dark');
+function darkLabel(){return document.body.classList.contains('dark')?'☀️ Light mode':'🌙 Dark mode'}
+function toggleDark(){document.body.classList.toggle('dark');
  store.set('dark',document.body.classList.contains('dark'));
- $('darkBtn').textContent=document.body.classList.contains('dark')?'☀️':'🌙';};
+ const b=$('darkBtn');if(b)b.textContent=document.body.classList.contains('dark')?'☀️':'🌙';
+ const m=$('menuDarkBtn');if(m)m.textContent=darkLabel();}
 
 let me=null; // {user, guest:{used,limit}} from /api/me
 function myPlan(){return me&&me.user?me.user.plan:'guest'}
@@ -1057,7 +1099,7 @@ $('modalX').onclick=closeModal;
 $('overlay').addEventListener('click',e=>{if(e.target.id==='overlay')closeModal()});
 function proModal(feature){
  const plan=myPlan();
- if(plan==='pro'||(plan==='starter'&&feature!=='Trending'&&feature!=='Search by Image')){
+ if(plan==='pro'||(plan==='starter'&&feature!=='Search by Image')){
   openModal('👑',feature,'This feature is included in your '+
    plan.charAt(0).toUpperCase()+plan.slice(1)+' plan and opens with live data.','','OK',()=>{});
   return;
@@ -1072,6 +1114,7 @@ $('pillnav').addEventListener('click',e=>{
  document.querySelectorAll('#pillnav button').forEach(x=>x.classList.remove('on'));
  b.classList.add('on');
  if(b.dataset.nav==='pro')proModal(b.dataset.feature);
+ else if(b.dataset.nav==='trending')openTrending();
  else if(b.dataset.nav==='portfolio')openPortfolio();
  else if(b.dataset.nav==='tools')openModal('🛠','Contributor Tools',
    'Keyword helper, title checker and CSV export are coming soon. Search and saved items work today.','','OK',()=>{});
@@ -1079,7 +1122,7 @@ $('pillnav').addEventListener('click',e=>{
    'Guides on finding low-competition niches are coming soon.','','OK',()=>{});
  else window.scrollTo({top:0,behavior:'smooth'});
 });
-$('dashBtn').onclick=async()=>{
+async function openDashboard(){
  await fetchMe();
  const u=me&&me.user;
  const plan=u?u.plan:'guest';
@@ -1387,7 +1430,25 @@ function extractAssetId(t){
  m=t.match(/\/(\d{5,})(?:[/?#]|$)/);return m?m[1]:'';
 }
 let currentMode={};
+let trendingLoaded=false;
+function runTrending(q){
+ $('q').value=q;
+ $('sort').value='most_downloaded';$('tbSort').value='most_downloaded';
+ run(true);
+}
+function openTrending(){
+ const p=$('trendingPanel');p.classList.add('show');
+ $('portfolioPanel').classList.remove('show');
+ $('trendChips').innerHTML=TRENDING.map(t=>
+  '<button type="button" class="chip" data-trend="'+esc(t[1])+'">'+t[0]+' '+esc(t[1])+'</button>').join('');
+ p.scrollIntoView({behavior:'smooth'});
+ if(!trendingLoaded){trendingLoaded=true;runTrending('icon');}  // Trending now: top downloaded
+}
+$('trendChips').addEventListener('click',e=>{
+ const c=e.target.closest('[data-trend]');if(c)runTrending(c.dataset.trend);
+});
 function openPortfolio(){
+ $('trendingPanel').classList.remove('show');
  const p=$('portfolioPanel');p.classList.add('show');renderTracked();
  p.scrollIntoView({behavior:'smooth'});setTimeout(()=>$('portInput').focus(),300);
 }
@@ -1654,7 +1715,6 @@ async function openOwner(){
    '<p style="margin-top:12px"><small>Setting Starter/Pro gives 30 days. Free removes the paid plan.</small></p>';
  }catch(e){$('ownerBody').textContent=e.message}
 }
-$('ownerBtn').onclick=openOwner;
 $('ownerX').onclick=()=>$('ownerOverlay').classList.remove('show');
 $('ownerOverlay').addEventListener('click',async e=>{
  if(e.target.id==='ownerOverlay'){e.target.classList.remove('show');return}
@@ -1670,14 +1730,39 @@ $('ownerOverlay').addEventListener('click',async e=>{
   await openOwner();await fetchMe();
  }catch(err){showToast(err.message);b.disabled=false}
 });
+function avatarHtml(u,big){
+ const initial=esc((u.name||u.email||'?').trim().charAt(0).toUpperCase()||'?');
+ return '<span class="avatarbtn" '+(big?'':'role="button" tabindex="0" ')+
+  'aria-label="Profile">'+(u.picture?
+   '<img src="'+esc(u.picture)+'" alt="" referrerpolicy="no-referrer" '+
+   'onerror="this.remove();this.parentNode.textContent=\''+initial+'\'">':initial)+'</span>';
+}
 function renderAuth(){
  const area=$('authArea');const u=me&&me.user;
- $('ownerBtn').style.display=(u&&u.owner)?'':'none';
  if(u){
-  area.innerHTML='<span class="userchip">'+esc(u.email)+
-   '<span class="planchip">'+esc(u.plan)+'</span>'+
-   '<button class="btn" id="logoutBtn" type="button">Logout</button></span>';
+  area.innerHTML='<span class="profilewrap">'+
+   '<button class="avatarbtn" id="profileBtn" type="button" aria-haspopup="true" aria-expanded="false" title="'+esc(u.name||u.email)+'">'+
+   (u.picture?'<img src="'+esc(u.picture)+'" alt="" referrerpolicy="no-referrer" onerror="this.remove()">':
+    esc((u.name||u.email||'?').trim().charAt(0).toUpperCase()))+'</button>'+
+   '<span class="profilemenu" id="profileMenu" role="menu">'+
+    '<span class="profilehead2">'+avatarHtml(u,true)+
+     '<span style="min-width:0"><span class="pname">'+esc(u.name||u.email.split('@')[0])+'</span><br>'+
+     '<span class="pemail">'+esc(u.email)+'</span><br>'+
+     '<span class="planchip">'+esc(u.plan)+(u.owner?' · Owner':'')+'</span></span></span>'+
+    '<button class="pitem" id="menuDashBtn" type="button">📊 Dashboard</button>'+
+    (u.owner?'<button class="pitem" id="menuOwnerBtn" type="button">👑 Owner Dashboard</button>':'')+
+    '<button class="pitem" id="menuDarkBtn" type="button">'+darkLabel()+'</button>'+
+    '<button class="pitem" id="logoutBtn" type="button">🚪 Logout</button>'+
+   '</span></span>';
+  const menu=$('profileMenu'),btn=$('profileBtn');
+  btn.onclick=e=>{e.stopPropagation();const open=menu.classList.toggle('show');
+   btn.setAttribute('aria-expanded',open?'true':'false')};
+  menu.addEventListener('click',e=>e.stopPropagation());
+  $('menuDashBtn').onclick=()=>{menu.classList.remove('show');openDashboard()};
+  if(u.owner)$('menuOwnerBtn').onclick=()=>{menu.classList.remove('show');openOwner()};
+  $('menuDarkBtn').onclick=()=>toggleDark();
   $('logoutBtn').onclick=async()=>{
+   menu.classList.remove('show');
    await fetch('/api/logout',{method:'POST'});
    if(window.google&&google.accounts&&google.accounts.id)google.accounts.id.disableAutoSelect();
    await fetchMe();
@@ -1686,12 +1771,22 @@ function renderAuth(){
  }else{
   area.innerHTML=
    '<button class="btn" id="loginBtn" type="button">Login</button> '+
-   '<button class="btn orange" id="signupBtn" type="button">Sign Up</button>';
+   '<button class="btn orange" id="signupBtn" type="button">Sign Up</button> '+
+   '<button class="btn icon" id="darkBtn" type="button" title="Dark / Light mode">'+
+   (document.body.classList.contains('dark')?'☀️':'🌙')+'</button>';
   $('loginBtn').onclick=()=>openAuth('login');
   $('signupBtn').onclick=()=>openAuth('signup');
+  $('darkBtn').onclick=toggleDark;
   initGoogle();
  }
 }
+document.addEventListener('click',()=>{
+ const m=$('profileMenu');if(m)m.classList.remove('show');
+ const b=$('profileBtn');if(b)b.setAttribute('aria-expanded','false');
+});
+document.addEventListener('keydown',e=>{
+ if(e.key==='Escape'){const m=$('profileMenu');if(m)m.classList.remove('show')}
+});
 async function fetchMe(){
  try{const r=await fetch('/api/me');me=await r.json()}catch(e){me={user:null,guest:{used:0,limit:2}}}
  renderAuth();return me;
@@ -2145,7 +2240,8 @@ class H(BaseHTTPRequestHandler):
         if path == "/api/signup":
             if existing:
                 return self._json(409, {"error": "Account already exists. Please log in."})
-            user = {"email": email, "password_hash": hash_password(pw),
+            user = {"email": email, "name": email.split("@")[0], "picture": "",
+                    "password_hash": hash_password(pw),
                     "plan": "pro" if email == OWNER_EMAIL else "free",
                     "plan_expires": None, "pending_plan": None,
                     "searches_date": _today(), "searches_count": 0, "disabled": False,
@@ -2175,7 +2271,8 @@ class H(BaseHTTPRequestHandler):
         if not credential:
             return self._json(400, {"error": "Missing Google credential."})
         try:
-            email = verify_google_credential(credential)
+            profile = verify_google_profile(credential)
+            email = profile["email"]
         except ValueError:
             return self._json(401, {"error": "Google login could not be verified. Try again."})
         try:
@@ -2185,6 +2282,8 @@ class H(BaseHTTPRequestHandler):
         created = False
         if not existing:
             existing = {"email": email, "password_hash": "",
+                        "name": profile.get("name") or email.split("@")[0],
+                        "picture": profile.get("picture") or "",
                         "auth_provider": "google",
                         "plan": "pro" if email == OWNER_EMAIL else "free",
                         "plan_expires": None, "pending_plan": None,
@@ -2197,8 +2296,16 @@ class H(BaseHTTPRequestHandler):
             created = True
         elif is_disabled(existing):
             return self._json(403, {"error": "This account has been disabled. Contact support."})
-        elif email == OWNER_EMAIL and effective_plan(existing) != "pro":
-            existing = user_update(email, {"plan": "pro"}) or existing
+        else:
+            updates = {}
+            if profile.get("name") and existing.get("name") != profile["name"]:
+                updates["name"] = profile["name"]
+            if profile.get("picture") and existing.get("picture") != profile["picture"]:
+                updates["picture"] = profile["picture"]
+            if email == OWNER_EMAIL and effective_plan(existing) != "pro":
+                updates["plan"] = "pro"
+            if updates:
+                existing = user_update(email, updates) or {**existing, **updates}
         return self._json(200, {"ok": True, "created": created,
                                 "user": public_user(existing)},
                           [self._session_cookie(email)])
