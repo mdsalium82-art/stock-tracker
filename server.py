@@ -969,49 +969,6 @@ body.dark .lbmedia{background:#16294f}
 #exportBtn{background:#16a34a;color:#fff;border:0;border-radius:10px;padding:11px 20px;font-weight:800;font-size:14.5px;cursor:pointer}
 #exportBtn:hover{background:#15803d}
 
-/* Home feed: dark mosaic like reference, Stock Tracker branding */
-.promo{display:none}
-body.homefeed{background:#0d0d0f;color:#f5f5f5}
-body.homefeed .top{background:#1b1b1e;border-bottom-color:#333;color:#fff}
-body.homefeed .pillnav{background:#26262a;border-color:#3a3a40}
-body.homefeed .pillnav button{color:#eee}
-body.homefeed .btn{background:#26262a;color:#fff;border-color:#444}
-body.homefeed .btn.orange{background:var(--orange);border-color:var(--orange)}
-body.homefeed main{max-width:1680px;padding:0 0 20px}
-body.homefeed .hero{display:none}
-body.homefeed .searchcard{background:#1b1b1e;border:0;border-radius:0;box-shadow:none;padding:14px 22px}
-body.homefeed .bar .in{background:#2b2b30;border-color:#444;color:#fff}
-body.homefeed .bar input{color:#fff}body.homefeed .paste{background:#3a3a40;color:#ddd}
-body.homefeed .ghost{background:#26262a;color:#fff;border-color:#444}
-body.homefeed .hint,body.homefeed .filters{display:none}
-body.homefeed .promo{display:flex;gap:18px;align-items:center;justify-content:center;background:linear-gradient(90deg,#0757b8,#3b1d8f);color:#fff;padding:16px 20px;font-size:17px;text-align:center;flex-wrap:wrap}
-body.homefeed .promo a{color:#fff;border:1.5px solid #fff;border-radius:999px;padding:7px 18px;text-decoration:none;font-weight:700;font-size:14px}
-body.homefeed .tabs,body.homefeed .chips{padding:0 22px}
-body.homefeed .tab,body.homefeed .chip{background:#26262a;color:#eee;border-color:#444}
-body.homefeed .tab.on{background:var(--orange);color:#fff}
-body.homefeed .feedlabel{padding:6px 22px 0;color:#fff}
-body.homefeed .feedlabel small{color:#bbb}
-body.homefeed .stats{display:none!important}
-body.homefeed .toolbar{background:#0d0d0f;border:0;box-shadow:none;color:#ddd;padding:10px 22px;margin:0}
-body.homefeed .toolbar .rescount{color:#ccc;border:0}body.homefeed .toolbar .rescount b{color:#fff}
-body.homefeed .toolbar select{background:#26262a;color:#fff;border-color:#444}
-body.homefeed .grid{grid-template-columns:repeat(6,minmax(0,1fr))!important;gap:7px;padding:0 22px;align-items:start}
-body.homefeed .card{background:#000;border:0;border-radius:0;box-shadow:none;height:auto}
-body.homefeed .card:nth-child(6n+1){grid-column:span 3}
-body.homefeed .card:nth-child(6n+4){grid-column:span 3}
-body.homefeed .card:nth-child(6n+2),body.homefeed .card:nth-child(6n+3),body.homefeed .card:nth-child(6n+5),body.homefeed .card:nth-child(6n+6){grid-column:span 2}
-body.homefeed .thumb{height:285px;min-height:285px;background:#222}
-body.homefeed .thumb img{object-fit:cover}
-body.homefeed .body{padding:5px 2px 12px;gap:0}
-body.homefeed .titlebox{background:none;height:auto;padding:0}
-body.homefeed .titlebox h3{font-size:12.5px;font-weight:600;color:#ddd;-webkit-line-clamp:1}
-body.homefeed .titleacts,body.homefeed .statboxes,body.homefeed .chiprow,body.homefeed .contribbar,body.homefeed .kwbox,body.homefeed .selcheck{display:none!important}
-body.homefeed .ai{left:12px}
-.dlpill{display:none}
-body.homefeed .dlpill{display:inline-block;position:absolute;left:12px;bottom:12px;z-index:3;background:#b6e61e;color:#0b1e3a;font-weight:800;font-size:13px;border-radius:999px;padding:5px 12px}
-body.homefeed .pricing{padding:0 22px}
-@media(max-width:1100px){body.homefeed .grid{grid-template-columns:repeat(4,minmax(0,1fr))!important}body.homefeed .card{grid-column:span 2!important}body.homefeed .thumb{height:230px;min-height:230px}}
-@media(max-width:700px){body.homefeed .grid{grid-template-columns:repeat(2,minmax(0,1fr))!important;padding:0 8px}body.homefeed .card{grid-column:span 1!important}body.homefeed .card:nth-child(3n+1){grid-column:span 2!important}body.homefeed .thumb{height:190px;min-height:190px}body.homefeed .searchcard{padding:12px}body.homefeed .tabs,body.homefeed .chips,body.homefeed .toolbar{padding-left:10px;padding-right:10px}}
 @media(max-width:1100px){.grid{grid-template-columns:repeat(2,minmax(0,1fr))!important}.stats{grid-template-columns:repeat(2,1fr)}.plans{grid-template-columns:1fr}}
 @media(max-width:700px){main{padding:22px 13px}h1{font-size:29px}
 .grid{grid-template-columns:1fr!important}.card{width:100%;min-width:0}
@@ -1074,7 +1031,6 @@ body.homefeed .pricing{padding:0 22px}
     </div></div>
   </div>
  </section>
- <div class="promo">See download counts before you design <a href="#pricing">Start free</a></div>
  <div class="chips" id="recentRow" style="display:none"></div>
  <div class="tabs" id="tabs">
   <button class="tab on" data-t="all">▦ All</button><button class="tab" data-t="vector">✒ Vector</button>
@@ -1773,7 +1729,7 @@ async function run(countUsage,keepPage,override){
   count:countUsage?'1':'0',page:page});
  if(currentMode.contributor)params.set('contributor',currentMode.contributor);
  if(currentMode.asset)params.set('asset',currentMode.asset);
- document.body.classList.toggle('homefeed',isFeed);if(isFeed)$('feedLabel').style.display='block';
+ document.body.classList.remove('homefeed');if(isFeed)$('feedLabel').style.display='block';
  showLoading(isFeed?'Loading recent downloads…'
   :currentMode.contributor?'Loading portfolio…'
   :currentMode.asset?'Loading asset…':'Loading results…');
@@ -1794,7 +1750,7 @@ async function run(countUsage,keepPage,override){
  if(d.usage&&me){if(me.user){me.user.searches_used_today=d.usage.used;me.user.search_limit=d.usage.limit}
   else{me.guest.used=d.usage.used;me.guest.limit=d.usage.limit}}
  lastResults=d.results;page=d.page||page;hasNext=!!d.has_next;lastTotal=+d.total||0;
- lastFeed=!!d.feed;document.body.classList.toggle('homefeed',lastFeed);$('feedLabel').style.display=lastFeed?'block':'none';
+ lastFeed=!!d.feed;document.body.classList.remove('homefeed');$('feedLabel').style.display=lastFeed?'block':'none';
  selected.clear();
  $('toolbar').style.display=d.results.length?'flex':'none';
  $('tbSort').value=$('sort').value;$('tbType').value=type;
@@ -1863,7 +1819,7 @@ function renderCards(){
   return '<article class="card"><div class="thumb">'+media+
    '<input type="checkbox" class="selcheck" data-sel="'+i+'" aria-label="Select asset">'+
    (a.ai?'<span class="ai">● AI</span>':'')+
-   '<button type="button" class="heart'+(on?' on':'')+'" data-i="'+i+'" title="Save">'+(on?'♥':'♡')+'</button><span class="dlpill">⬇ '+fmt(a.downloads)+'</span>'+thumbBtns+'</div>'+
+   '<button type="button" class="heart'+(on?' on':'')+'" data-i="'+i+'" title="Save">'+(on?'♥':'♡')+'</button>'+thumbBtns+'</div>'+
    '<div class="body">'+
    '<div class="titlebox"><h3>'+title+'</h3><span class="titleacts">'+
    '<button type="button" class="titleall">All</button>'+
