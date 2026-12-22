@@ -388,7 +388,7 @@ def _normalize_item(it):
                                   "downloadsCount", "download_count"], 0))
     uploaded, up_dt = _norm_date(_first(
         it, ["uploadDate", "uploaded", "dateUploaded", "upload_date",
-             "createdAt", "created_at", "date"], ""))
+             "createdAt", "created_at", "uploadedAt", "uploaded_at", "date"], ""))
     per_month = _num(_first(it, ["perMonth", "downloadsPerMonth", "per_month",
                                   "monthlyDownloads", "performancePerMonth"], 0))
     if not per_month and downloads and up_dt:
@@ -437,9 +437,12 @@ def _normalize_item(it):
     preview = _url_of(_first(it, ["previewUrl", "videoUrl", "preview_url",
                                    "mp4Url", "videoPreviewUrl", "video_preview",
                                    "previewVideo", "renditionUrl", "previews",
-                                   "renditions"], ""))
-    thumb = _url_of(_first(it, ["thumbnailUrl", "thumbnail", "imageUrl",
-                                 "image", "posterUrl", "poster"], ""))
+                                   "renditions", "video_preview_url",
+                                   "preview"], ""))
+    thumb = _url_of(_first(it, ["thumbnailUrl", "thumbnail_url", "thumbnail",
+                                 "thumbUrl", "thumb", "imageUrl", "image_url",
+                                 "image", "posterUrl", "poster_url", "poster",
+                                 "previewImageUrl", "preview_image"], ""))
     if _is_video_url(thumb):  # thumbnail field actually holds the video
         preview = preview or thumb
         thumb = ""
@@ -477,11 +480,14 @@ def _normalize_item(it):
         icon="idcard", keywords=str(kw),
         ai=ai_val is True or str(ai_val).lower() in ("true", "yes", "1", "ai"),
         featured=bool(_first(it, ["featured", "isFeatured"], False)),
-        asset_id=str(_first(it, ["assetId", "id"], "")),
-        url=str(_first(it, ["url", "assetUrl", "pageUrl"], "")),
+        asset_id=str(_first(it, ["assetId", "asset_id", "stockId", "id"], "")),
+        url=str(_first(it, ["url", "assetUrl", "asset_url", "pageUrl", "adobeUrl", "link"], "")),
         thumbnail=str(thumb) if str(thumb).startswith("http") else "",
         thumbnailUrl=str(thumb) if str(thumb).startswith("http") else "",
-        previewUrl=preview)
+        previewUrl=preview,
+        views=_num(_first(it, ["viewCount", "views", "view_count"], 0)),
+        similar=_num(_first(it, ["similarAssets", "similarCount",
+                                   "similar_assets"], 0)))
 
 PER_PAGE = 100
 MAX_PAGE = 5
@@ -500,14 +506,11 @@ def _apify_payload(q, typ, sort="relevance", needed=PER_PAGE,
         return {"assetIds": [int(asset) if str(asset).isdigit() else asset],
                 "maxItems": 1}
     if contributor:
-        # Integer ID + contributor page startUrl: string contributorIds
-        # returned live 0 results for a valid contributor.
-        payload = {"contributorIds": [int(contributor)
-                                      if str(contributor).isdigit() else contributor],
-                   "startUrls": [f"https://stock.adobe.com/contributor/{contributor}"],
-                   "maxItems": needed, "maxItemsPerSearch": needed}
-        if sort in _SORT_MAP:
-            payload["sortBy"] = _SORT_MAP[sort]
+        # cliqtomedia field is creatorIds (strings); contributorIds
+        # returned live 0 results for valid contributor 207193819.
+        payload = {"creatorIds": [str(contributor)],
+                   "maxItems": needed, "maxItemsPerSearch": needed,
+                   "sortBy": _SORT_MAP.get(sort, "downloads")}
         if typ and typ != "all" and typ in _TYPE_MAP:
             payload["assetTypes"] = [_TYPE_MAP[typ]]
         return payload
@@ -531,33 +534,39 @@ def apify_search(q, typ, sort="relevance", ai="all", needed=PER_PAGE,
     with _lock:
         now = time.time()
         candidates = [(k[6], v[1]) for k, v in _APIFY_CACHE.items()
-                      if k[:6] == base and k[6] >= needed and v[0] > now]
+                      if k[:6] == base and k[6] >= needed and v[0] > now and v[1]]
         if candidates:
             candidates.sort(key=lambda c: c[0])
             return [dict(x) for x in candidates[0][1][:needed]]
-    url = (f"https://api.apify.com/v2/acts/{urllib.parse.quote(APIFY_ACTOR_ID, safe='~')}"
-           f"/run-sync-get-dataset-items?token={urllib.parse.quote(APIFY_TOKEN)}&timeout=120")
-    payload = _apify_payload(q, typ, sort, needed, contributor, asset)
-    try:
-        req = urllib.request.Request(url, data=json.dumps(payload).encode(),
-                                     headers={"Content-Type": "application/json"})
-        with urllib.request.urlopen(req, timeout=130) as r:
-            items = json.loads(r.read().decode("utf-8", "replace"))
-    except urllib.error.HTTPError as e:
+    def run(actor, payload):
+        url = (f"https://api.apify.com/v2/acts/{urllib.parse.quote(actor, safe='~')}"
+               f"/run-sync-get-dataset-items?token={urllib.parse.quote(APIFY_TOKEN)}&timeout=120")
         try:
-            body = e.read().decode("utf-8", "replace")
-        except Exception:
-            body = ""
-        snippet = body.replace(APIFY_TOKEN, "***")[:200] if APIFY_TOKEN else body[:200]
-        raise RuntimeError(f"Apify HTTP {e.code}: {snippet}".strip())
-    if isinstance(items, dict):  # some actors wrap results
-        items = items.get("items") or items.get("results") or items.get("data") or []
-    out = [x for x in (_normalize_item(it) for it in items) if x]
+            req = urllib.request.Request(url, data=json.dumps(payload).encode(),
+                                         headers={"Content-Type": "application/json"})
+            with urllib.request.urlopen(req, timeout=130) as r:
+                items = json.loads(r.read().decode("utf-8", "replace"))
+        except urllib.error.HTTPError as e:
+            try:
+                body = e.read().decode("utf-8", "replace")
+            except Exception:
+                body = ""
+            snippet = body.replace(APIFY_TOKEN, "***")[:200] if APIFY_TOKEN else body[:200]
+            raise RuntimeError(f"Apify HTTP {e.code}: {snippet}".strip())
+        if isinstance(items, dict):  # some actors wrap results
+            items = items.get("items") or items.get("results") or items.get("data") or []
+        return [x for x in (_normalize_item(it) for it in items) if x]
+    out = run(APIFY_ACTOR_ID, _apify_payload(q, typ, sort, needed, contributor, asset))
+    if contributor and not out:
+        # Fallback actor: quarra uses contributors:[id].
+        out = run("quarra~adobe-stock-scraper",
+                  {"contributors": [str(contributor)], "maxItems": needed})
     # Live results already match the keyword; only apply type/ai/sort locally.
     result = _filter_sort(out, "", "all" if asset else typ, sort, ai)[:1 if asset else needed]
-    with _lock:
-        _APIFY_CACHE[key] = (time.time() + _APIFY_CACHE_TTL,
-                             [dict(x) for x in result])
+    if result:  # cache only non-empty, so a 0-result miss retries live
+        with _lock:
+            _APIFY_CACHE[key] = (time.time() + _APIFY_CACHE_TTL,
+                                 [dict(x) for x in result])
     return result
 
 def _paginate(results, page):
