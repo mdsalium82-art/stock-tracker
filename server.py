@@ -534,7 +534,6 @@ footer{color:var(--mut);font-size:13px;margin:34px 0 10px;text-align:center}
 .gwrap{display:grid;gap:12px;justify-items:center;margin-top:14px}
 .gdiv{display:flex;align-items:center;gap:12px;width:100%;color:var(--mut);font-size:13px}
 .gdiv::before,.gdiv::after{content:"";flex:1;border-top:1px solid var(--line)}
-#googleHeaderBtn{display:inline-flex;align-items:center}
 .payopts{display:grid;gap:14px;text-align:left;margin-top:6px}
 .paybox{border:1px solid var(--line);border-radius:14px;padding:16px}
 .paybox h3{font-size:16px;margin-bottom:6px}
@@ -991,7 +990,7 @@ function renderAuth(){
    openModal('👋','Logged out','You have been logged out.','','OK',()=>{});
   };
  }else{
-  area.innerHTML=(ST_GOOGLE_ID?'<span id="googleHeaderBtn"></span> ':'')+
+  area.innerHTML=
    '<button class="btn" id="loginBtn" type="button">Login</button> '+
    '<button class="btn orange" id="signupBtn" type="button">Sign Up</button>';
   $('loginBtn').onclick=()=>openAuth('login');
@@ -1068,9 +1067,6 @@ function initGoogle(){
   text:'continue_with',logo_alignment:'left'};
  const mb=$('googleBtn');
  if(mb&&!mb.hasChildNodes())google.accounts.id.renderButton(mb,{...opts,width:320});
- const hb=$('googleHeaderBtn');
- if(hb&&!hb.hasChildNodes())
-  google.accounts.id.renderButton(hb,{...opts,size:'medium',text:'signin',width:190});
 }
 window.onGoogleLibraryLoad=initGoogle;
 let googleTries=0;
