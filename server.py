@@ -538,12 +538,66 @@ def _apify_payload(q, typ, sort="relevance", needed=PER_PAGE,
             payload["assetTypes"] = [_TYPE_MAP[typ]]
         return payload
     payload = {"searchQueries": [q or "id card icon"],
-               "maxItems": needed, "maxItemsPerSearch": needed}
+               "maxItems": needed, "maxItemsPerSearch": needed,
+               "keywordReport": True}  # ask actor for total result count
     if sort in _SORT_MAP:  # relevance: omit sortBy (actor default)
         payload["sortBy"] = _SORT_MAP[sort]
     if typ and typ != "all" and typ in _TYPE_MAP:
         payload["assetTypes"] = [_TYPE_MAP[typ]]
     return payload
+
+_TOTAL_FIELDS = ["totalResults", "total_results", "totalCount", "total_count",
+                 "totalAssets", "total_assets", "totalItems", "total_items",
+                 "nbResults", "nb_results", "resultCount", "resultsCount",
+                 "totalFound", "total_found", "totalHits", "total_hits",
+                 "hits", "found", "total"]
+_TOTAL_NESTED = ["keywordReport", "keyword_report", "report", "summary",
+                 "meta", "metadata", "pagination", "searchInfo",
+                 "search_info", "stats"]
+
+def _total_from_obj(obj, allow_count=False):
+    if not isinstance(obj, dict):
+        return 0
+    fields = _TOTAL_FIELDS + (["count"] if allow_count else [])
+    best = 0
+    for f in fields:
+        best = max(best, _num(obj.get(f)))
+    for n in _TOTAL_NESTED:
+        v = obj.get(n)
+        if isinstance(v, dict):
+            best = max(best, _total_from_obj(v, allow_count=True))
+        elif isinstance(v, list):
+            for x in v:
+                best = max(best, _total_from_obj(x, allow_count=True))
+    return best
+
+def _is_report_item(it):
+    """Keyword-report object (not an asset): explicit report marker, or a
+    total field with no asset identity (id/title/url/thumbnail)."""
+    if not isinstance(it, dict):
+        return False
+    marker = str(it.get("type") or it.get("reportType") or it.get("kind") or "").lower()
+    if "report" in marker or marker in ("summary", "keywordreport", "keyword_report"):
+        return True
+    if it.get("keywordReport") is True or it.get("isReport") is True:
+        return True
+    has_total = _total_from_obj(it, allow_count=True) > 0
+    has_asset = any(it.get(k) for k in
+                    ("assetId", "asset_id", "stockId", "title", "name",
+                     "url", "assetUrl", "thumbnailUrl", "thumbnail"))
+    return has_total and not has_asset
+
+def _split_total(items):
+    """-> (total_or_0, asset_items). Report items are dropped from cards;
+    a total field riding on asset items is read but assets are kept."""
+    total, assets = 0, []
+    for it in items or []:
+        if _is_report_item(it):
+            total = max(total, _total_from_obj(it, allow_count=True))
+        else:
+            total = max(total, _total_from_obj(it))
+            assets.append(it)
+    return total, assets
 
 def apify_search(q, typ, sort="relevance", ai="all", needed=PER_PAGE,
                  contributor="", asset=""):
@@ -556,11 +610,12 @@ def apify_search(q, typ, sort="relevance", ai="all", needed=PER_PAGE,
     key = base + (needed,)
     with _lock:
         now = time.time()
-        candidates = [(k[6], v[1]) for k, v in _APIFY_CACHE.items()
+        candidates = [(k[6], v[1], v[2] if len(v) > 2 else 0)
+                      for k, v in _APIFY_CACHE.items()
                       if k[:6] == base and k[6] >= needed and v[0] > now and v[1]]
         if candidates:
             candidates.sort(key=lambda c: c[0])
-            return [dict(x) for x in candidates[0][1][:needed]]
+            return [dict(x) for x in candidates[0][1][:needed]], candidates[0][2]
     def run(actor, payload):
         url = (f"https://api.apify.com/v2/acts/{urllib.parse.quote(actor, safe='~')}"
                f"/run-sync-get-dataset-items?token={urllib.parse.quote(APIFY_TOKEN)}&timeout=120")
@@ -576,21 +631,25 @@ def apify_search(q, typ, sort="relevance", ai="all", needed=PER_PAGE,
                 body = ""
             snippet = body.replace(APIFY_TOKEN, "***")[:200] if APIFY_TOKEN else body[:200]
             raise RuntimeError(f"Apify HTTP {e.code}: {snippet}".strip())
+        wrap_total = 0
         if isinstance(items, dict):  # some actors wrap results
+            wrap_total = _total_from_obj(items, allow_count=True)
             items = items.get("items") or items.get("results") or items.get("data") or []
-        return [x for x in (_normalize_item(it) for it in items) if x]
-    out = run(APIFY_ACTOR_ID, _apify_payload(q, typ, sort, needed, contributor, asset))
+        total, asset_items = _split_total(items if isinstance(items, list) else [])
+        return ([x for x in (_normalize_item(it) for it in asset_items) if x],
+                max(total, wrap_total))
+    out, total = run(APIFY_ACTOR_ID, _apify_payload(q, typ, sort, needed, contributor, asset))
     if contributor and not out:
         # Fallback actor: quarra uses contributors:[id].
-        out = run("quarra~adobe-stock-scraper",
-                  {"contributors": [str(contributor)], "maxItems": needed})
+        out, total = run("quarra~adobe-stock-scraper",
+                         {"contributors": [str(contributor)], "maxItems": needed})
     # Live results already match the keyword; only apply type/ai/sort locally.
     result = _filter_sort(out, "", "all" if asset else typ, sort, ai)[:1 if asset else needed]
     if result:  # cache only non-empty, so a 0-result miss retries live
         with _lock:
             _APIFY_CACHE[key] = (time.time() + _APIFY_CACHE_TTL,
-                                 [dict(x) for x in result])
-    return result
+                                 [dict(x) for x in result], total)
+    return result, total
 
 def _paginate(results, page):
     start = (page - 1) * PER_PAGE
@@ -605,11 +664,12 @@ def search(q, typ, sort="relevance", ai="all", page=1, contributor="", asset="")
         return sample_search(q, typ, sort, ai)
     if APIFY_TOKEN:
         try:
-            return apify_search(q, typ, sort, ai, needed=page * PER_PAGE,
-                                contributor=contributor, asset=asset), "live", None
+            results, total = apify_search(q, typ, sort, ai, needed=page * PER_PAGE,
+                                          contributor=contributor, asset=asset)
+            return results, "live", None, total
         except Exception as e:  # fall back, but say so — never fake live
-            return fallback(), "sample", f"Live data error: {e}"
-    return fallback(), "sample", None
+            return fallback(), "sample", f"Live data error: {e}", 0
+    return fallback(), "sample", None, 0
 
 PAGE = r"""<!DOCTYPE html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
@@ -953,7 +1013,7 @@ body.dark .lbmedia{background:#16294f}
  </section>
  <section class="profilehead" id="profileHead"></section>
  <section class="toolbar" id="toolbar" style="display:none">
-  <div class="rescount"><b id="tbCount">0</b> Results</div>
+  <div class="rescount"><b id="tbCount">0</b> <span id="tbLabel">Results</span></div>
   <label class="tbsel">⇅ <select id="tbSort" aria-label="Sort results">
    <option value="relevance">Default Results</option><option value="newest">Newest</option>
    <option value="featured">Featured</option><option value="most_downloaded">Most Downloaded</option>
@@ -1070,7 +1130,7 @@ const TRENDING=[['💼','business icon'],['🤖','ai technology'],['💍','weddi
 const $=id=>document.getElementById(id);
 const fmt=n=>Number(n||0).toLocaleString('en-US');
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-let type='all', ai='all', searched=false, lastResults=[], page=1, hasNext=false;
+let type='all', ai='all', searched=false, lastResults=[], page=1, hasNext=false, lastTotal=0;
 const store={
  get(k,d){try{return JSON.parse(localStorage.getItem('st_'+k))??d}catch(e){return d}},
  set(k,v){try{localStorage.setItem('st_'+k,JSON.stringify(v))}catch(e){}}
@@ -1253,7 +1313,10 @@ function perfScore(a){return a.downloads>0?Math.max(1,Math.min(100,Math.round((+
 function perfClass(score){return score>=90?' perf-top':score>=70?' perf-high':score>=35?' perf-mid':''}
 function updateToolbar(){
  const n=lastResults.length;
- $('tbCount').textContent=fmt(n);
+ if(lastTotal&&lastTotal>n){$('tbCount').textContent=fmt(lastTotal);
+  $('tbLabel').textContent='Results ('+fmt(n)+' shown · Page '+page+')';}
+ else{$('tbCount').textContent=fmt(n);
+  $('tbLabel').textContent='shown · Page '+page;}
  $('exportBtn').textContent='⬇ Export CSV ('+(selected.size||n)+')';
  const all=n>0&&selected.size===n;
  $('selectAllBtn').textContent=all?'◎ Deselect All':'◎ Select All';
@@ -1554,7 +1617,7 @@ async function run(countUsage,keepPage,override){
  }
  if(d.usage&&me){if(me.user){me.user.searches_used_today=d.usage.used;me.user.search_limit=d.usage.limit}
   else{me.guest.used=d.usage.used;me.guest.limit=d.usage.limit}}
- lastResults=d.results;page=d.page||page;hasNext=!!d.has_next;
+ lastResults=d.results;page=d.page||page;hasNext=!!d.has_next;lastTotal=+d.total||0;
  selected.clear();
  $('toolbar').style.display=d.results.length?'flex':'none';
  $('tbSort').value=$('sort').value;$('tbType').value=type;
@@ -1566,14 +1629,16 @@ async function run(countUsage,keepPage,override){
  const b=$('badge');
  if(d.source==='live'){b.style.display='none';}
  else{b.style.display='inline-block';b.textContent='Sample data — live data coming soon'+(d.error?' ('+d.error+')':'');b.classList.remove('live');}
- $('count').innerHTML=fmt(d.results.length)+' results · Page '+page+' in <b>'+secs+'s</b>';
+ $('count').innerHTML=(lastTotal&&lastTotal>d.results.length
+   ?'Total '+fmt(lastTotal)+' results · '+fmt(d.results.length)+' shown'
+   :fmt(d.results.length)+' shown')+' · Page '+page+' in <b>'+secs+'s</b>';
  $('stats').style.display='grid';
  const top=d.results.length?Math.max(...d.results.map(a=>+a.downloads||0)):0;
  const avg=d.results.length?Math.round(d.results.reduce((s,a)=>s+ +a.per_month,0)/d.results.length):0;
- $('sTotal').textContent=fmt(d.results.length);
+ $('sTotal').textContent=fmt(lastTotal&&lastTotal>d.results.length?lastTotal:d.results.length);
  $('sTop').textContent=fmt(top);
  $('sAvg').textContent=fmt(avg);
- $('sComp').textContent=d.results.length>12?'High':d.results.length>5?'Medium':'Low';
+ $('sComp').textContent=(lastTotal?lastTotal>50000?'High':lastTotal>5000?'Medium':'Low':d.results.length>12?'High':d.results.length>5?'Medium':'Low');
  updateProfileHead(currentMode.contributor||'');
  renderCards();
  if(currentMode.asset&&d.results.length)openLightbox(0);
@@ -2125,7 +2190,7 @@ class H(BaseHTTPRequestHandler):
         asset = extract_asset_id(qs.get("asset", [""])[0])
         if asset:
             contributor = ""  # asset lookup wins over a stale contributor param
-        results, source, err = search(
+        results, source, err, total = search(
             qs.get("q", [""])[0], qs.get("type", ["all"])[0],
             qs.get("sort", ["relevance"])[0], qs.get("ai", ["all"])[0], page=page,
             contributor=contributor, asset=asset)
@@ -2135,6 +2200,7 @@ class H(BaseHTTPRequestHandler):
         self._json(200, {"source": source, "error": err, "results": page_results,
                          "contributor": contributor, "asset": asset,
                          "page": page, "per_page": PER_PAGE, "has_next": has_next,
+                         "total": total or None,
                          "usage": {"used": used, "limit": limit, "plan": plan}}, headers)
 
     def do_POST(self):
