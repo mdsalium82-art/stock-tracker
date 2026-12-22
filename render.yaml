@@ -1,0 +1,12 @@
+services:
+  - type: web
+    name: stock-tracker
+    runtime: python
+    plan: free
+    buildCommand: ""
+    startCommand: python3 server.py
+    envVars:
+      - key: APIFY_TOKEN
+        sync: false
+      - key: APIFY_ACTOR_ID
+        value: quarra~adobe-stock-scraper
