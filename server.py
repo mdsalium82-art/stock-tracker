@@ -1022,7 +1022,7 @@ body.guest .lnav{display:flex}
 .toolbar{gap:10px;padding:12px}.toolbar .rescount{border-right:0;padding-right:0}.toolbar .spacer{display:none}.toolbar .tbsel{flex:1}.toolbar select{flex:1;min-width:0}#selectAllBtn,#exportBtn{flex:1}}
 </style></head><body>
 <header class="top"><div class="topin">
- <a class="logo" href="/"><span class="mark">📈</span>Stock Tracker</a>
+ <a class="logo" id="logoLink" href="/" title="Stock Tracker home"><span class="mark">📈</span>Stock Tracker</a>
  <nav class="lnav"><a class="on" href="#landing">Home</a><a href="#lfeatures">Features</a><a href="#pricing">Pricing</a><a href="#lfeatures">How It Works</a><a href="mailto:mdsalium82@gmail.com">Contact</a></nav>
  <nav class="pillnav" id="pillnav">
   <button class="on" data-nav="search">🔍 Search</button>
@@ -2128,6 +2128,28 @@ window.onGoogleLibraryLoad=initGoogle;
 let googleTries=0;
 const googleTimer=setInterval(()=>{initGoogle();
  if(googleReady||++googleTries>40||!ST_GOOGLE_ID)clearInterval(googleTimer)},250);
+// Logo = refresh home: logged in, clear keyword/filters/results and
+// show the Search home with the Recent downloads feed again.
+// Logged out, keep the normal href="/" landing refresh.
+$('logoLink').addEventListener('click',e=>{
+ if(!me||!me.user)return;
+ e.preventDefault();
+ $('q').value='';$('portInput').value='';
+ $('imgUrl').value='';$('imgKw').value='';$('imgFile').value='';showImgPreview('');
+ $('sort').value='relevance';$('tbSort').value='relevance';
+ type='all';$('ctype').value='all';$('tbType').value='all';
+ document.querySelectorAll('.tab').forEach(x=>x.classList.toggle('on',x.dataset.t==='all'));
+ ai='all';
+ document.querySelectorAll('#aiRadios button').forEach(x=>x.classList.toggle('on',x.dataset.ai==='all'));
+ currentMode={};page=1;hasNext=false;lastTotal=0;lastFeed=false;lastResults=[];
+ selected.clear();trendingLoaded=false;
+ $('profileHead').classList.remove('show');$('profileHead').innerHTML='';
+ $('savedPanel').classList.remove('show');
+ $('lightbox').classList.remove('show');closeModal();
+ history.replaceState(null,'','/');
+ showSection('search');
+ run(false);  // empty q = Recent downloads feed, no quota
+});
 document.querySelectorAll('[data-lact]').forEach(b=>b.onclick=()=>{
  if(b.dataset.lact==='signup')openAuth('signup');
  else if(b.dataset.lact==='login')openAuth('login');
