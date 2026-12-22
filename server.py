@@ -403,7 +403,7 @@ def _normalize_item(it):
         preview = ""
     kw = _first(it, ["keywords", "tags"], "")
     if isinstance(kw, list):
-        kw = " ".join(str(x.get("name", x)) if isinstance(x, dict) else str(x) for x in kw)
+        kw = ", ".join(str(x.get("name", x)) if isinstance(x, dict) else str(x) for x in kw)
     ai_val = _first(it, ["isAiGenerated", "isAI", "ai", "isGenerativeAI",
                           "generativeAI", "is_ai", "aiGenerated"], False)
     return dict(
@@ -575,6 +575,14 @@ a.playbtn{text-decoration:none}
 .meta b{display:block;font-size:13.5px;color:var(--ink)}
 .meta b a{color:inherit;text-decoration:none}
 .meta b a:hover{text-decoration:underline;color:var(--orange)}
+.dl .dlicon{color:var(--orange);font-size:22px}
+.kwchips{display:flex;gap:6px;flex-wrap:wrap;margin-top:11px}
+.kwchip{background:var(--soft);border:1px solid var(--line);color:var(--mut);border-radius:999px;padding:3px 10px;font-size:12px;font-weight:600;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.copyrow{display:flex;gap:8px;flex-wrap:wrap;margin-top:11px}
+.copybtn{border:1px solid var(--line);background:var(--card);color:var(--ink);border-radius:9px;padding:7px 12px;font-size:12.5px;font-weight:700;cursor:pointer}
+.copybtn:hover{border-color:var(--orange);color:var(--orange)}
+.toast{position:fixed;left:50%;bottom:26px;transform:translate(-50%,20px);background:var(--navy);color:#fff;font-weight:700;font-size:14.5px;padding:12px 22px;border-radius:999px;box-shadow:0 10px 30px rgba(4,14,34,.35);opacity:0;pointer-events:none;transition:opacity .2s,transform .2s;z-index:99}
+.toast.show{opacity:1;transform:translate(-50%,0)}
 .empty{grid-column:1/-1;text-align:center;color:var(--mut);padding:44px 14px;background:var(--card);border-radius:16px;border:1px dashed var(--line)}
 .empty h3{color:var(--ink);margin-bottom:6px}
 .panel{background:var(--card);border:1px solid var(--line);border-radius:18px;padding:20px;margin-top:22px;display:none}
@@ -747,6 +755,7 @@ footer{color:var(--mut);font-size:13px;margin:34px 0 10px;text-align:center}
  <a href="/terms" style="color:var(--orange);font-weight:700">Terms of Service</a> ·
  <a href="mailto:mdsalium82@gmail.com" style="color:var(--orange);font-weight:700">Contact</a></footer>
 </main>
+<div class="toast" id="toast" role="status" aria-live="polite">Copied</div>
 <div class="overlay" id="overlay"><div class="modal">
  <button class="x" id="modalX">✕</button>
  <div class="crown" id="modalIcon">👑</div>
@@ -968,9 +977,37 @@ function emptyState(){
   POPULAR.map(p=>'<button type="button" class="chip pop" data-q="'+p+'">'+p+'</button>').join('')+
   '</div></div>';
 }
-$('grid').addEventListener('click',e=>{
+let toastTimer=null;
+function showToast(msg){
+ const t=$('toast');t.textContent=msg;t.classList.add('show');
+ clearTimeout(toastTimer);toastTimer=setTimeout(()=>t.classList.remove('show'),1800);
+}
+async function copyText(text){
+ try{
+  if(navigator.clipboard&&window.isSecureContext){await navigator.clipboard.writeText(text);return true}
+  throw new Error('clipboard unavailable');
+ }catch(e){
+  const ta=document.createElement('textarea');
+  ta.value=text;ta.style.position='fixed';ta.style.opacity='0';
+  document.body.appendChild(ta);ta.focus();ta.select();
+  let ok=false;try{ok=document.execCommand('copy')}catch(err){}
+  ta.remove();return ok;
+ }
+}
+function kwList(a){
+ const raw=String(a.keywords||'').trim();if(!raw)return[];
+ return (raw.includes(',')?raw.split(','):raw.split(/\s+/)).map(s=>s.trim()).filter(Boolean);
+}
+$('grid').addEventListener('click',async e=>{
  const pop=e.target.closest('.pop');
  if(pop){$('q').value=pop.dataset.q;run(true);return}
+ const copy=e.target.closest('.copybtn');
+ if(copy){
+  const a=lastResults[+copy.dataset.i];if(!a)return;
+  const text=copy.dataset.copy==='keywords'?kwList(a).join(', '):a.title;
+  showToast(await copyText(text)?'Copied':'Copy failed');
+  return;
+ }
  const heart=e.target.closest('.heart');
  if(heart)toggleSave(+heart.dataset.i,heart);
 });
@@ -1066,14 +1103,20 @@ async function run(countUsage,keepPage){
   }
   const title=a.url?'<a href="'+esc(a.url)+'" target="_blank" rel="noopener">'+esc(a.title)+'</a>':esc(a.title);
   const contrib=a.contributor_url?'<a href="'+esc(a.contributor_url)+'" target="_blank" rel="noopener" title="View contributor profile">'+esc(a.contributor)+'</a>':esc(a.contributor);
+  const kws=kwList(a);
+  const kwHtml=kws.length?'<div class="kwchips">'+kws.slice(0,8).map(k=>'<span class="kwchip" title="'+esc(k)+'">'+esc(k)+'</span>').join('')+
+   (kws.length>8?'<span class="kwchip">+'+(kws.length-8)+' more</span>':'')+'</div>':'';
   return '<article class="card"><div class="thumb">'+media+
    '<span class="type">'+esc(a.type)+'</span>'+(a.ai?'<span class="ai">● AI</span>':'')+
    '<button type="button" class="heart'+(on?' on':'')+'" data-i="'+i+'" title="Save">'+(on?'♥':'♡')+'</button></div>'+
    '<div class="body"><h3>'+title+'</h3>'+
-   '<div class="dl">'+fmt(a.downloads)+' <span>downloads</span></div>'+
+   '<div class="dl"><span class="dlicon">⬇</span> '+fmt(a.downloads)+' <span>downloads</span></div>'+
    '<div class="pm">'+fmt(a.per_month)+' / month</div>'+
    '<div class="meta"><span><b>'+contrib+'</b>Uploaded: '+esc(a.uploaded)+'</span>'+
    '<span style="text-transform:capitalize">'+esc(a.type)+'</span></div>'+
+   kwHtml+
+   '<div class="copyrow"><button type="button" class="copybtn" data-i="'+i+'" data-copy="title">⧉ Copy title</button>'+
+   (kws.length?'<button type="button" class="copybtn" data-i="'+i+'" data-copy="keywords">⧉ Copy keywords</button>':'')+'</div>'+
    (a.url?'<a class="adobe" href="'+esc(a.url)+'" target="_blank" rel="noopener">View on Adobe ↗</a>':'')+
    '</div></article>';
  }).join('')
