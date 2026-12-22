@@ -564,9 +564,9 @@ body.dark .radios button.on{background:var(--orange)}
 .stats{display:grid;grid-template-columns:repeat(4,1fr);gap:15px;margin:16px 0 20px}
 .stat{background:var(--card);border:1px solid var(--line);border-radius:16px;padding:17px}
 .stat small{color:var(--mut)}.stat .n{font-size:29px;font-weight:800;margin-top:4px}
-.grid{display:grid;grid-template-columns:repeat(3,1fr);gap:18px}
+.grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:18px}
 .pager{display:flex;gap:14px;align-items:center;justify-content:center;margin:22px 0 6px;font-weight:700}.pager .btn:disabled{opacity:.4;cursor:not-allowed}
-.card{background:var(--card);border:1px solid var(--line);border-radius:22px;overflow:hidden;box-shadow:0 4px 18px rgba(11,30,58,.07);display:flex;flex-direction:column}
+.card{background:var(--card);border:1px solid var(--line);border-radius:22px;overflow:hidden;box-shadow:0 4px 18px rgba(11,30,58,.07);display:flex;flex-direction:column;min-width:0;width:100%}
 .thumb{aspect-ratio:16/10;min-height:210px;background:#f7f1e5;display:grid;place-items:center;position:relative;overflow:hidden}
 body.dark .thumb{background:#16294f}
 .thumb img{width:100%;height:100%;object-fit:contain}
@@ -673,10 +673,17 @@ footer{color:var(--mut);font-size:13px;margin:34px 0 10px;text-align:center}
 .paybox p{margin:0 0 10px;font-size:14px}
 .paybox img.qr{width:180px;height:180px;display:block;margin:8px auto}
 .paybox .go,.paybox .ghost{width:100%;justify-content:center;text-decoration:none}
-@media(max-width:900px){.grid{grid-template-columns:repeat(2,1fr)}.stats{grid-template-columns:repeat(2,1fr)}.plans{grid-template-columns:1fr}}
-@media(max-width:640px){main{padding:22px 13px}h1{font-size:29px}.grid{grid-template-columns:1fr}
-.pillnav{order:3;width:100%;overflow-x:auto;flex-wrap:nowrap}.pillnav button{white-space:nowrap}
-.right{margin-left:0}.count{margin-left:0}.go{flex:1}.ghost{flex:1;justify-content:center}}
+@media(max-width:1100px){.grid{grid-template-columns:repeat(2,minmax(0,1fr))!important}.stats{grid-template-columns:repeat(2,1fr)}.plans{grid-template-columns:1fr}}
+@media(max-width:700px){main{padding:22px 13px}h1{font-size:29px}
+.grid{grid-template-columns:1fr!important}.card{width:100%;min-width:0}
+.topin{padding:10px 13px;gap:10px}.logo{font-size:18px}
+.pillnav{order:3;width:100%;overflow-x:auto;flex-wrap:nowrap}.pillnav button{white-space:nowrap;padding:8px 12px}
+.right{margin-left:0;flex-wrap:wrap}.btn{padding:9px 14px}
+.bar .in{flex:1 1 100%;min-width:0}.count{margin-left:0;width:100%}
+.go{flex:1}.ghost{flex:1;justify-content:center}
+.filters{gap:14px}.f{flex:1 1 140px}.f select{width:100%}.radios{flex-wrap:wrap}
+.statboxes{grid-template-columns:1fr 1.25fr}.dlbox .big,.perfbox .big{font-size:32px}
+.thumb{min-height:0}.stats{gap:10px}.stat{padding:14px}.stat .n{font-size:24px}}
 </style></head><body>
 <header class="top"><div class="topin">
  <a class="logo" href="/"><span class="mark">📈</span>Stock Tracker</a>
