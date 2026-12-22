@@ -401,6 +401,19 @@ def _normalize_item(it):
         preview = ""
     if not str(preview).startswith("http"):
         preview = ""
+    country = _first(it, ["authorCountry", "contributorCountry",
+                           "creatorCountry", "country", "countryName",
+                           "author_country", "contributor_country"], "")
+    if not country and contributor_obj:
+        country = (contributor_obj.get("country")
+                   or contributor_obj.get("countryName") or "")
+    if isinstance(country, dict):
+        country = country.get("name") or ""
+    category = _first(it, ["category", "categoryName", "categories"], "")
+    if isinstance(category, list):
+        category = category[0] if category else ""
+    if isinstance(category, dict):
+        category = category.get("name") or category.get("title") or ""
     kw = _first(it, ["keywords", "tags"], "")
     if isinstance(kw, list):
         kw = ", ".join(str(x.get("name", x)) if isinstance(x, dict) else str(x) for x in kw)
@@ -411,7 +424,8 @@ def _normalize_item(it):
         type=typ,
         downloads=downloads, per_month=per_month,
         contributor=str(contributor), contributor_id=contributor_id,
-        contributor_url=contributor_url, uploaded=uploaded,
+        contributor_url=contributor_url, country=str(country or ""),
+        category=str(category or ""), uploaded=uploaded,
         icon="idcard", keywords=str(kw),
         ai=ai_val is True or str(ai_val).lower() in ("true", "yes", "1", "ai"),
         featured=bool(_first(it, ["featured", "isFeatured"], False)),
@@ -552,35 +566,54 @@ body.dark .radios button.on{background:var(--orange)}
 .stat small{color:var(--mut)}.stat .n{font-size:29px;font-weight:800;margin-top:4px}
 .grid{display:grid;grid-template-columns:repeat(3,1fr);gap:18px}
 .pager{display:flex;gap:14px;align-items:center;justify-content:center;margin:22px 0 6px;font-weight:700}.pager .btn:disabled{opacity:.4;cursor:not-allowed}
-.card{background:var(--card);border:1px solid var(--line);border-radius:16px;overflow:hidden;box-shadow:0 2px 10px rgba(11,30,58,.05)}
-.thumb{height:150px;background:linear-gradient(135deg,#eef3fb,#fdf1e7);display:grid;place-items:center;position:relative}
-body.dark .thumb{background:linear-gradient(135deg,#16294f,#3a2a1a)}
-.thumb img,.thumb video{width:100%;height:100%;object-fit:cover}
-.thumb video{cursor:pointer;background:#000}
-.playbtn{position:absolute;top:50%;left:50%;transform:translate(-50%,-50%);width:52px;height:52px;border-radius:50%;border:0;background:rgba(11,30,58,.72);color:#fff;font-size:20px;cursor:pointer;display:grid;place-items:center;transition:opacity .2s;z-index:2}
+.card{background:var(--card);border:1px solid var(--line);border-radius:22px;overflow:hidden;box-shadow:0 4px 18px rgba(11,30,58,.07);display:flex;flex-direction:column}
+.thumb{aspect-ratio:16/10;min-height:210px;background:#f7f1e5;display:grid;place-items:center;position:relative;overflow:hidden}
+body.dark .thumb{background:#16294f}
+.thumb img{width:100%;height:100%;object-fit:contain}
+.thumb video{width:100%;height:100%;object-fit:cover;cursor:pointer;background:#000}
+.playbtn{position:absolute;top:50%;left:50%;transform:translate(-50%,-50%);width:56px;height:56px;border-radius:50%;border:0;background:rgba(11,30,58,.72);color:#fff;font-size:21px;cursor:pointer;display:grid;place-items:center;transition:opacity .2s;z-index:2}
 .thumb.playing .playbtn{opacity:0;pointer-events:none}
 a.playbtn{text-decoration:none}
-.body h3 a{color:inherit;text-decoration:none}
-.body h3 a:hover{text-decoration:underline;color:var(--orange)}
-.adobe{display:inline-block;margin-top:10px;font-size:13px;font-weight:700;color:var(--orange);text-decoration:none}
-.adobe:hover{text-decoration:underline}
-.type{position:absolute;top:12px;left:12px;background:#fff;border:1px solid #c9d6ee;color:#1d4ed8;font-size:12px;font-weight:700;padding:3px 10px;border-radius:8px;text-transform:capitalize}
-.ai{position:absolute;top:12px;right:52px;background:#fff;border-radius:8px;font-size:12px;font-weight:700;padding:3px 9px;color:#c2410c}
-.heart{position:absolute;top:9px;right:10px;width:34px;height:34px;border-radius:50%;border:1px solid var(--line);background:#fff;font-size:16px;cursor:pointer;color:#94a7c4;line-height:1}
-.heart.on{color:#e11d48;border-color:#fecdd3}
-.body{padding:16px}.body h3{font-size:17px;margin-bottom:8px}
-.dl{font-size:27px;font-weight:800}.dl span{font-size:13px;color:var(--mut);font-weight:500}
-.pm{color:var(--mut);font-size:13.5px;margin:2px 0 12px}
-.meta{display:flex;justify-content:space-between;align-items:center;border-top:1px solid var(--line);padding-top:12px;font-size:13px;color:var(--mut)}
-.meta b{display:block;font-size:13.5px;color:var(--ink)}
-.meta b a{color:inherit;text-decoration:none}
-.meta b a:hover{text-decoration:underline;color:var(--orange)}
-.dl .dlicon{color:var(--orange);font-size:22px}
-.kwchips{display:flex;gap:6px;flex-wrap:wrap;margin-top:11px}
-.kwchip{background:var(--soft);border:1px solid var(--line);color:var(--mut);border-radius:999px;padding:3px 10px;font-size:12px;font-weight:600;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.copyrow{display:flex;gap:8px;flex-wrap:wrap;margin-top:11px}
-.copybtn{border:1px solid var(--line);background:var(--card);color:var(--ink);border-radius:9px;padding:7px 12px;font-size:12.5px;font-weight:700;cursor:pointer}
-.copybtn:hover{border-color:var(--orange);color:var(--orange)}
+.ai{position:absolute;top:12px;left:12px;background:#fff;border-radius:8px;font-size:12px;font-weight:700;padding:4px 10px;color:#c2410c;z-index:3}
+.heart{position:absolute;top:12px;right:12px;width:44px;height:44px;border-radius:50%;border:0;background:#fff;font-size:20px;cursor:pointer;color:#94a7c4;line-height:1;box-shadow:0 3px 12px rgba(11,30,58,.18);z-index:3}
+.heart.on{color:#e11d48}
+.thumbbtns{position:absolute;right:12px;bottom:12px;display:flex;gap:8px;z-index:3}
+.iconbtn{width:42px;height:42px;border-radius:12px;border:0;background:#fff;color:var(--navy);font-size:18px;cursor:pointer;display:grid;place-items:center;box-shadow:0 3px 12px rgba(11,30,58,.16);text-decoration:none}
+.iconbtn:hover{color:var(--orange)}
+.body{padding:14px;display:flex;flex-direction:column;gap:12px;flex:1}
+.titlebox{background:var(--soft);border-radius:14px;padding:13px 14px;display:flex;gap:10px;align-items:flex-start}
+.titlebox h3{font-size:16.5px;line-height:1.4;flex:1}
+.titlebox h3 a{color:inherit;text-decoration:none}
+.titlebox h3 a:hover{text-decoration:underline;color:var(--orange)}
+.copyicon{border:0;background:none;color:var(--mut);font-size:18px;cursor:pointer;padding:2px;flex:none}
+.copyicon:hover{color:var(--orange)}
+.statboxes{display:grid;grid-template-columns:1fr 1.25fr;gap:10px}
+.dlbox{background:#b6e61e;color:#0b1e3a;border-radius:14px;padding:12px 14px;position:relative}
+.perfbox{background:linear-gradient(120deg,#2563eb,#06b6d4);color:#fff;border-radius:14px;padding:12px 14px;position:relative}
+.dlbox small,.perfbox small{font-size:11.5px;font-weight:800;letter-spacing:.06em}
+.dlbox .big,.perfbox .big{font-size:30px;font-weight:800;line-height:1.15}
+.perfbox .big span{font-size:15px;font-weight:700}
+.statboxes .sicon{position:absolute;top:10px;right:12px;font-size:16px;opacity:.85}
+.chiprow{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+.mchip{background:var(--card);border:1px solid var(--line);color:var(--mut);border-radius:10px;padding:6px 12px;font-size:13px;font-weight:600;max-width:46%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.mchip.typechip{color:#1d4ed8;border-color:#c9d6ee;text-transform:capitalize}
+.mchip.datechip{color:#15803d;border-color:#bbf7d0;background:#f0fdf4;margin-left:auto;max-width:none}
+body.dark .mchip.datechip{background:#123324}
+.contribbar{display:flex;align-items:center;gap:10px;background:#f3e8ff;border-radius:14px;padding:11px 14px;color:#0b1e3a;text-decoration:none;font-weight:700;font-size:15px}
+body.dark .contribbar{background:#2a2145;color:#eaf1ff}
+.contribbar .person{background:#b6e61e;color:#0b1e3a;border-radius:7px;width:26px;height:26px;display:grid;place-items:center;font-size:14px;flex:none}
+.contribbar .cname{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.contribbar .country{border:1.5px solid #b6e61e;background:#fff;color:#0b1e3a;border-radius:999px;padding:3px 12px;font-size:13px;font-weight:600;flex:none}
+.contribbar .arrow{margin-left:auto;color:#a855f7;font-size:19px;flex:none}
+.kwbox{border:1.5px solid #d9f99d;background:#fcfff0;border-radius:16px;padding:13px 14px;margin-top:auto}
+body.dark .kwbox{background:#1a2b16;border-color:#3f6212}
+.kwhead{display:flex;align-items:center;gap:8px;font-weight:800;letter-spacing:.04em;font-size:14.5px}
+.kwcount{background:#b6e61e;color:#0b1e3a;border-radius:999px;padding:1px 11px;font-size:13px}
+.kwhead .allbtn{margin-left:auto;border:0;background:none;font-weight:700;font-size:14.5px;cursor:pointer;color:var(--ink)}
+.kwchips{display:flex;gap:7px;flex-wrap:wrap;margin-top:11px}
+.kwchip{background:#fff;border:1.5px solid #d9f99d;color:#0b1e3a;border-radius:999px;padding:5px 13px;font-size:13.5px;font-weight:500;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.kwchip.extra{display:none}
+.kwbox.open .kwchip.extra{display:inline-block}
 .toast{position:fixed;left:50%;bottom:26px;transform:translate(-50%,20px);background:var(--navy);color:#fff;font-weight:700;font-size:14.5px;padding:12px 22px;border-radius:999px;box-shadow:0 10px 30px rgba(4,14,34,.35);opacity:0;pointer-events:none;transition:opacity .2s,transform .2s;z-index:99}
 .toast.show{opacity:1;transform:translate(-50%,0)}
 .empty{grid-column:1/-1;text-align:center;color:var(--mut);padding:44px 14px;background:var(--card);border-radius:16px;border:1px dashed var(--line)}
@@ -1001,13 +1034,21 @@ function kwList(a){
 $('grid').addEventListener('click',async e=>{
  const pop=e.target.closest('.pop');
  if(pop){$('q').value=pop.dataset.q;run(true);return}
- const copy=e.target.closest('.copybtn');
+ const copy=e.target.closest('[data-copy]');
  if(copy){
   const a=lastResults[+copy.dataset.i];if(!a)return;
   const text=copy.dataset.copy==='keywords'?kwList(a).join(', '):a.title;
+  if(!text){showToast('No keywords');return}
   showToast(await copyText(text)?'Copied':'Copy failed');
   return;
  }
+ const allb=e.target.closest('.allbtn');
+ if(allb){const box=allb.closest('.kwbox');box.classList.toggle('open');
+  allb.textContent=box.classList.contains('open')?'Less':'All';return}
+ const exp=e.target.closest('[data-expand]');
+ if(exp){const a=lastResults[+exp.dataset.expand];
+  const u=a&&(a.thumbnailUrl||a.thumbnail||a.previewUrl||a.url);
+  if(u)window.open(u,'_blank','noopener');return}
  const heart=e.target.closest('.heart');
  if(heart)toggleSave(+heart.dataset.i,heart);
 });
@@ -1102,22 +1143,42 @@ async function run(countUsage,keepPage){
    media=linked+(isVid?(a.url?'<a class="playbtn" href="'+esc(a.url)+'" target="_blank" rel="noopener" aria-label="View video on Adobe">▶</a>':'<span class="playbtn">▶</span>'):'');
   }
   const title=a.url?'<a href="'+esc(a.url)+'" target="_blank" rel="noopener">'+esc(a.title)+'</a>':esc(a.title);
-  const contrib=a.contributor_url?'<a href="'+esc(a.contributor_url)+'" target="_blank" rel="noopener" title="View contributor profile">'+esc(a.contributor)+'</a>':esc(a.contributor);
   const kws=kwList(a);
-  const kwHtml=kws.length?'<div class="kwchips">'+kws.slice(0,8).map(k=>'<span class="kwchip" title="'+esc(k)+'">'+esc(k)+'</span>').join('')+
-   (kws.length>8?'<span class="kwchip">+'+(kws.length-8)+' more</span>':'')+'</div>':'';
+  const score=a.downloads>0?Math.max(1,Math.min(100,Math.round((+a.per_month||0)*4))):0;
+  const up=new Date(a.uploaded);
+  let ago='';
+  if(!isNaN(up)){const days=Math.floor((Date.now()-up.getTime())/86400000);
+   if(days<0)ago='';else if(days===0)ago=' (today)';
+   else if(days<30)ago=' ('+days+(days===1?' day':' days')+' ago)';
+   else if(days<365){const m=Math.max(1,Math.round(days/30.44));ago=' ('+m+(m===1?' month':' months')+' ago)'}
+   else{const y=Math.round(days/365.25*10)/10;ago=' ('+y+(y===1?' year':' years')+' ago)'}}
+  const dateTxt=String(a.uploaded||'').replace(/^0/,'');
+  const contribInner='<span class="person">👤</span><span class="cname">'+esc(a.contributor)+'</span>'+
+   (a.country?'<span class="country">'+esc(a.country)+'</span>':'')+'<span class="arrow">›</span>';
+  const contribBar=a.contributor_url?'<a class="contribbar" href="'+esc(a.contributor_url)+'" target="_blank" rel="noopener" title="View contributor profile">'+contribInner+'</a>'
+   :'<div class="contribbar">'+contribInner+'</div>';
+  const kwChips=kws.map((k,ki)=>'<span class="kwchip'+(ki>=5?' extra':'')+'" title="'+esc(k)+'">'+esc(k)+'</span>').join('');
+  const thumbBtns='<div class="thumbbtns">'+
+   '<button type="button" class="iconbtn" data-expand="'+i+'" title="Expand" aria-label="Expand">⛶</button>'+
+   '<button type="button" class="iconbtn" data-i="'+i+'" data-copy="title" title="Copy title" aria-label="Copy title">⧉</button>'+
+   (a.url?'<a class="iconbtn" href="'+esc(a.url)+'" target="_blank" rel="noopener" title="View on Adobe" aria-label="View on Adobe">↗</a>':'')+'</div>';
   return '<article class="card"><div class="thumb">'+media+
-   '<span class="type">'+esc(a.type)+'</span>'+(a.ai?'<span class="ai">● AI</span>':'')+
-   '<button type="button" class="heart'+(on?' on':'')+'" data-i="'+i+'" title="Save">'+(on?'♥':'♡')+'</button></div>'+
-   '<div class="body"><h3>'+title+'</h3>'+
-   '<div class="dl"><span class="dlicon">⬇</span> '+fmt(a.downloads)+' <span>downloads</span></div>'+
-   '<div class="pm">'+fmt(a.per_month)+' / month</div>'+
-   '<div class="meta"><span><b>'+contrib+'</b>Uploaded: '+esc(a.uploaded)+'</span>'+
-   '<span style="text-transform:capitalize">'+esc(a.type)+'</span></div>'+
-   kwHtml+
-   '<div class="copyrow"><button type="button" class="copybtn" data-i="'+i+'" data-copy="title">⧉ Copy title</button>'+
-   (kws.length?'<button type="button" class="copybtn" data-i="'+i+'" data-copy="keywords">⧉ Copy keywords</button>':'')+'</div>'+
-   (a.url?'<a class="adobe" href="'+esc(a.url)+'" target="_blank" rel="noopener">View on Adobe ↗</a>':'')+
+   (a.ai?'<span class="ai">● AI</span>':'')+
+   '<button type="button" class="heart'+(on?' on':'')+'" data-i="'+i+'" title="Save">'+(on?'♥':'♡')+'</button>'+thumbBtns+'</div>'+
+   '<div class="body">'+
+   '<div class="titlebox"><h3>'+title+'</h3>'+
+   '<button type="button" class="copyicon" data-i="'+i+'" data-copy="title" title="Copy title" aria-label="Copy title">⧉</button></div>'+
+   '<div class="statboxes">'+
+   '<div class="dlbox"><small>DOWNLOADS</small><span class="sicon">⬇</span><div class="big">'+fmt(a.downloads)+'</div></div>'+
+   '<div class="perfbox"><small>PERFORMANCE</small><span class="sicon">⚡</span><div class="big">'+score+'/100 <span>~'+fmt(a.per_month)+'D/M</span></div></div></div>'+
+   '<div class="chiprow">'+(a.category?'<span class="mchip" title="'+esc(a.category)+'">'+esc(a.category)+'</span>':'')+
+   '<span class="mchip typechip">'+esc(a.type)+'</span>'+
+   '<span class="mchip datechip">📅 '+esc(dateTxt)+esc(ago)+'</span></div>'+
+   contribBar+
+   '<div class="kwbox"><div class="kwhead"><span>🏷</span> KEYWORDS <span class="kwcount">'+kws.length+'</span>'+
+   (kws.length>5?'<button type="button" class="allbtn">All</button>':'<span style="margin-left:auto"></span>')+
+   '<button type="button" class="copyicon" data-i="'+i+'" data-copy="keywords" title="Copy keywords" aria-label="Copy keywords">⧉</button></div>'+
+   (kws.length?'<div class="kwchips">'+kwChips+'</div>':'')+'</div>'+
    '</div></article>';
  }).join('')
  :'<div class="empty"><h3>No results found</h3><p>Try another keyword, e.g. “wedding”, “dental”, “solar”, or clear the AI / content-type filters.</p></div>';
