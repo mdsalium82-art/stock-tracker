@@ -373,7 +373,9 @@ def _normalize_item(it):
         thumbnail=str(thumb) if str(thumb).startswith("http") else "",
         thumbnailUrl=str(thumb) if str(thumb).startswith("http") else "")
 
-_APIFY_CACHE = {}  # (q, type, sort, ai) -> (expires_at, results); live only
+PER_PAGE = 100
+MAX_PAGE = 5
+_APIFY_CACHE = {}  # (q, type, sort, ai, needed) -> (expires_at, results); live only
 _APIFY_CACHE_TTL = 24 * 3600
 _SORT_MAP = {"most_downloaded": "downloads", "newest": "newest",
              "featured": "featured", "undiscovered": "undiscovered"}
@@ -381,27 +383,32 @@ _TYPE_MAP = {"vector": "vectors", "photo": "images",
              "illustration": "illustrations", "video": "videos",
              "template": "templates", "3d": "3d"}
 
-def _apify_payload(q, typ, sort="relevance"):
+def _apify_payload(q, typ, sort="relevance", needed=PER_PAGE):
     payload = {"searchQueries": [q or "id card icon"],
-               "maxItems": 50, "maxItemsPerSearch": 50}
+               "maxItems": needed, "maxItemsPerSearch": needed}
     if sort in _SORT_MAP:  # relevance: omit sortBy (actor default)
         payload["sortBy"] = _SORT_MAP[sort]
     if typ and typ != "all" and typ in _TYPE_MAP:
         payload["assetTypes"] = [_TYPE_MAP[typ]]
     return payload
 
-def apify_search(q, typ, sort="relevance", ai="all"):
+def apify_search(q, typ, sort="relevance", ai="all", needed=PER_PAGE):
     """Live route (only when APIFY_TOKEN is set). Verified actor:
     cliqtomedia~adobe-stock-scraper (APIFY_ACTOR_ID env overrides).
-    Successful results cached 24h to save Apify cost."""
-    key = ((q or "").strip().lower(), typ or "all", sort or "relevance", ai or "all")
+    Successful results cached 24h to save Apify cost; a larger cached
+    fetch is reused (truncated) for a smaller page request."""
+    base = ((q or "").strip().lower(), typ or "all", sort or "relevance", ai or "all")
+    key = base + (needed,)
     with _lock:
-        hit = _APIFY_CACHE.get(key)
-        if hit and hit[0] > time.time():
-            return [dict(x) for x in hit[1]]
+        now = time.time()
+        candidates = [(k[4], v[1]) for k, v in _APIFY_CACHE.items()
+                      if k[:4] == base and k[4] >= needed and v[0] > now]
+        if candidates:
+            candidates.sort(key=lambda c: c[0])
+            return [dict(x) for x in candidates[0][1][:needed]]
     url = (f"https://api.apify.com/v2/acts/{urllib.parse.quote(APIFY_ACTOR_ID, safe='~')}"
            f"/run-sync-get-dataset-items?token={urllib.parse.quote(APIFY_TOKEN)}&timeout=120")
-    payload = _apify_payload(q, typ, sort)
+    payload = _apify_payload(q, typ, sort, needed)
     try:
         req = urllib.request.Request(url, data=json.dumps(payload).encode(),
                                      headers={"Content-Type": "application/json"})
@@ -418,16 +425,20 @@ def apify_search(q, typ, sort="relevance", ai="all"):
         items = items.get("items") or items.get("results") or items.get("data") or []
     out = [x for x in (_normalize_item(it) for it in items) if x]
     # Live results already match the keyword; only apply type/ai/sort locally.
-    result = _filter_sort(out, "", typ, sort, ai)
+    result = _filter_sort(out, "", typ, sort, ai)[:needed]
     with _lock:
         _APIFY_CACHE[key] = (time.time() + _APIFY_CACHE_TTL,
                              [dict(x) for x in result])
     return result
 
-def search(q, typ, sort="relevance", ai="all"):
+def _paginate(results, page):
+    start = (page - 1) * PER_PAGE
+    return results[start:start + PER_PAGE], (len(results) == page * PER_PAGE and page < MAX_PAGE)
+
+def search(q, typ, sort="relevance", ai="all", page=1):
     if APIFY_TOKEN:
         try:
-            return apify_search(q, typ, sort, ai), "live", None
+            return apify_search(q, typ, sort, ai, needed=page * PER_PAGE), "live", None
         except Exception as e:  # fall back, but say so — never fake live
             return sample_search(q, typ, sort, ai), "sample", f"Live data error: {e}"
     return sample_search(q, typ, sort, ai), "sample", None
@@ -492,6 +503,7 @@ body.dark .radios button.on{background:var(--orange)}
 .stat{background:var(--card);border:1px solid var(--line);border-radius:16px;padding:17px}
 .stat small{color:var(--mut)}.stat .n{font-size:29px;font-weight:800;margin-top:4px}
 .grid{display:grid;grid-template-columns:repeat(3,1fr);gap:18px}
+.pager{display:flex;gap:14px;align-items:center;justify-content:center;margin:22px 0 6px;font-weight:700}.pager .btn:disabled{opacity:.4;cursor:not-allowed}
 .card{background:var(--card);border:1px solid var(--line);border-radius:16px;overflow:hidden;box-shadow:0 2px 10px rgba(11,30,58,.05)}
 .thumb{height:150px;background:linear-gradient(135deg,#eef3fb,#fdf1e7);display:grid;place-items:center;position:relative}
 body.dark .thumb{background:linear-gradient(135deg,#16294f,#3a2a1a)}
@@ -634,6 +646,11 @@ footer{color:var(--mut);font-size:13px;margin:34px 0 10px;text-align:center}
   <div class="stat"><small>Competition</small><div class="n" id="sComp">—</div></div>
  </section>
  <section class="grid" id="grid"></section>
+ <div class="pager" id="pager" style="display:none">
+  <button class="btn" id="prevPage" type="button">← Previous</button>
+  <span id="pageInfo">Page 1</span>
+  <button class="btn orange" id="nextPage" type="button">Next →</button>
+ </div>
  <section class="panel" id="savedPanel">
   <h2>♥ Saved Items</h2>
   <div class="radios" id="savedTabs" style="display:inline-flex">
@@ -711,7 +728,7 @@ const POPULAR=['business','technology','nature','background','people','food','tr
 const $=id=>document.getElementById(id);
 const fmt=n=>Number(n||0).toLocaleString('en-US');
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-let type='all', ai='all', searched=false, lastResults=[];
+let type='all', ai='all', searched=false, lastResults=[], page=1, hasNext=false;
 const store={
  get(k,d){try{return JSON.parse(localStorage.getItem('st_'+k))??d}catch(e){return d}},
  set(k,v){try{localStorage.setItem('st_'+k,JSON.stringify(v))}catch(e){}}
@@ -934,12 +951,13 @@ $('savedTabs').addEventListener('click',e=>{
  b.classList.add('on');savedTab=b.dataset.st;renderSaved();
 });
 
-async function run(countUsage){
+async function run(countUsage,keepPage){
  const q=$('q').value.trim();
  if(countUsage)pushRecent(q);
+ if(!keepPage)page=1;
  searched=true;
  const t0=performance.now();
- const params=new URLSearchParams({q:q,type:type,sort:$('sort').value,ai:ai,count:countUsage?'1':'0'});
+ const params=new URLSearchParams({q:q,type:type,sort:$('sort').value,ai:ai,count:countUsage?'1':'0',page:page});
  const r=await fetch('/api/search?'+params.toString());
  const d=await r.json();const secs=((performance.now()-t0)/1000).toFixed(2);
  if(r.status===429){
@@ -953,11 +971,15 @@ async function run(countUsage){
  }
  if(d.usage&&me){if(me.user){me.user.searches_used_today=d.usage.used;me.user.search_limit=d.usage.limit}
   else{me.guest.used=d.usage.used;me.guest.limit=d.usage.limit}}
- lastResults=d.results;
+ lastResults=d.results;page=d.page||page;hasNext=!!d.has_next;
+ $('pager').style.display=(d.results.length||page>1)?'flex':'none';
+ $('pageInfo').textContent='Page '+page;
+ $('prevPage').disabled=page<=1;
+ $('nextPage').disabled=!hasNext;
  const b=$('badge');
  if(d.source==='live'){b.style.display='none';}
  else{b.style.display='inline-block';b.textContent='Sample data — live data coming soon'+(d.error?' ('+d.error+')':'');b.classList.remove('live');}
- $('count').innerHTML=fmt(d.results.length)+' results in <b>'+secs+'s</b>';
+ $('count').innerHTML=fmt(d.results.length)+' results · Page '+page+' in <b>'+secs+'s</b>';
  $('stats').style.display='grid';
  const top=d.results.length?Math.max(...d.results.map(a=>+a.downloads||0)):0;
  const avg=d.results.length?Math.round(d.results.reduce((s,a)=>s+ +a.per_month,0)/d.results.length):0;
@@ -980,6 +1002,8 @@ async function run(countUsage){
  :'<div class="empty"><h3>No results found</h3><p>Try another keyword, e.g. “wedding”, “dental”, “solar”, or clear the AI / content-type filters.</p></div>';
 }
 $('f').addEventListener('submit',e=>{e.preventDefault();run(true)});
+$('prevPage').onclick=()=>{if(page>1){page--;run(false,true);$('grid').scrollIntoView({behavior:'smooth'})}};
+$('nextPage').onclick=()=>{if(hasNext){page++;run(false,true);$('grid').scrollIntoView({behavior:'smooth'})}};
 $('tabs').addEventListener('click',e=>{
  const btn=e.target.closest('.tab');if(!btn)return;
  document.querySelectorAll('.tab').forEach(x=>x.classList.remove('on'));
@@ -1284,10 +1308,17 @@ class H(BaseHTTPRequestHandler):
                                     "exp": time.time() + 2 * 86400})
                 headers.append(("Set-Cookie", f"st_guest={token}; HttpOnly; Path=/; "
                                               f"Max-Age={2 * 86400}; SameSite=Lax"))
+        try:
+            page = int(qs.get("page", ["1"])[0])
+        except (TypeError, ValueError):
+            page = 1
+        page = max(1, min(MAX_PAGE, page))
         results, source, err = search(
             qs.get("q", [""])[0], qs.get("type", ["all"])[0],
-            qs.get("sort", ["relevance"])[0], qs.get("ai", ["all"])[0])
-        self._json(200, {"source": source, "error": err, "results": results,
+            qs.get("sort", ["relevance"])[0], qs.get("ai", ["all"])[0], page=page)
+        page_results, has_next = _paginate(results, page)
+        self._json(200, {"source": source, "error": err, "results": page_results,
+                         "page": page, "per_page": PER_PAGE, "has_next": has_next,
                          "usage": {"used": used, "limit": limit, "plan": plan}}, headers)
 
     def do_POST(self):
