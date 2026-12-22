@@ -11,7 +11,7 @@ from urllib.parse import urlparse, parse_qs
 
 PORT = int(os.environ.get("PORT", "8000"))
 APIFY_TOKEN = os.environ.get("APIFY_TOKEN", "").strip()
-APIFY_ACTOR_ID = os.environ.get("APIFY_ACTOR_ID", "quarra~adobe-stock-scraper").strip()
+APIFY_ACTOR_ID = os.environ.get("APIFY_ACTOR_ID", "cliqtomedia~adobe-stock-scraper").strip()
 SUPABASE_URL = os.environ.get("SUPABASE_URL", "").strip().rstrip("/")
 SUPABASE_SERVICE_KEY = os.environ.get("SUPABASE_SERVICE_KEY", "").strip()
 AUTH_SECRET = os.environ.get("AUTH_SECRET", "dev-only-change-me").encode()
@@ -306,9 +306,12 @@ def _first(it, names, default=""):
 
 def _norm_type(v):
     t = str(v or "vector").strip().lower()
-    return {"vectors": "vector", "photos": "photo", "images": "photo",
-            "illustrations": "illustration", "videos": "video",
-            "templates": "template", "3d render": "3d", "3d renders": "3d"}.get(t, t)
+    return {"vectors": "vector", "vector": "vector", "photos": "photo",
+            "photo": "photo", "images": "photo", "image": "photo",
+            "illustrations": "illustration", "illustration": "illustration",
+            "videos": "video", "video": "video",
+            "templates": "template", "template": "template",
+            "3d render": "3d", "3d renders": "3d", "3d": "3d"}.get(t, t)
 
 def _norm_date(v):
     """Return (display '12 Nov 2025', datetime or None)."""
@@ -347,15 +350,15 @@ def _normalize_item(it):
                                "contributorName", "authorName"], "—")
     if isinstance(contributor, dict):
         contributor = contributor.get("name") or contributor.get("username") or "—"
-    thumb = _first(it, ["thumbnail", "imageUrl", "thumbnailUrl", "previewUrl",
-                         "image", "preview", "url"], "")
+    thumb = _first(it, ["thumbnailUrl", "thumbnail", "imageUrl", "previewUrl",
+                         "image", "preview"], "")
     if isinstance(thumb, dict):
         thumb = thumb.get("url") or thumb.get("src") or ""
     kw = _first(it, ["keywords", "tags"], "")
     if isinstance(kw, list):
         kw = " ".join(str(x.get("name", x)) if isinstance(x, dict) else str(x) for x in kw)
-    ai_val = _first(it, ["isAI", "ai", "isGenerativeAI", "generativeAI",
-                          "is_ai", "aiGenerated"], False)
+    ai_val = _first(it, ["isAiGenerated", "isAI", "ai", "isGenerativeAI",
+                          "generativeAI", "is_ai", "aiGenerated"], False)
     return dict(
         title=str(_first(it, ["title", "name", "caption"], "Untitled")),
         type=_norm_type(_first(it, ["contentType", "type", "assetType",
@@ -365,42 +368,61 @@ def _normalize_item(it):
         icon="idcard", keywords=str(kw),
         ai=ai_val is True or str(ai_val).lower() in ("true", "yes", "1", "ai"),
         featured=bool(_first(it, ["featured", "isFeatured"], False)),
-        thumbnail=str(thumb) if str(thumb).startswith("http") else "")
+        asset_id=str(_first(it, ["assetId", "id"], "")),
+        url=str(_first(it, ["url", "assetUrl", "pageUrl"], "")),
+        thumbnail=str(thumb) if str(thumb).startswith("http") else "",
+        thumbnailUrl=str(thumb) if str(thumb).startswith("http") else "")
+
+_APIFY_CACHE = {}  # (q, type, sort, ai) -> (expires_at, results); live only
+_APIFY_CACHE_TTL = 24 * 3600
+_SORT_MAP = {"most_downloaded": "downloads", "newest": "newest",
+             "featured": "featured", "undiscovered": "undiscovered"}
+_TYPE_MAP = {"vector": "vectors", "photo": "images",
+             "illustration": "illustrations", "video": "videos",
+             "template": "templates", "3d": "3d"}
+
+def _apify_payload(q, typ, sort="relevance"):
+    payload = {"searchQueries": [q or "id card icon"],
+               "maxItems": 50, "maxItemsPerSearch": 50}
+    if sort in _SORT_MAP:  # relevance: omit sortBy (actor default)
+        payload["sortBy"] = _SORT_MAP[sort]
+    if typ and typ != "all" and typ in _TYPE_MAP:
+        payload["assetTypes"] = [_TYPE_MAP[typ]]
+    return payload
 
 def apify_search(q, typ, sort="relevance", ai="all"):
-    """Live route (only when APIFY_TOKEN is set). Actor input field names
-    differ per actor, so try common payloads; normalize output defensively."""
+    """Live route (only when APIFY_TOKEN is set). Verified actor:
+    cliqtomedia~adobe-stock-scraper (APIFY_ACTOR_ID env overrides).
+    Successful results cached 24h to save Apify cost."""
+    key = ((q or "").strip().lower(), typ or "all", sort or "relevance", ai or "all")
+    with _lock:
+        hit = _APIFY_CACHE.get(key)
+        if hit and hit[0] > time.time():
+            return [dict(x) for x in hit[1]]
     url = (f"https://api.apify.com/v2/acts/{urllib.parse.quote(APIFY_ACTOR_ID, safe='~')}"
            f"/run-sync-get-dataset-items?token={urllib.parse.quote(APIFY_TOKEN)}&timeout=120")
-    kw = q or "id card icon"
-    base = {"maxItems": 60, "maxResults": 60, "limit": 60}
-    payloads = [
-        dict(base, search=kw, keyword=kw, query=kw, searchQuery=kw, keywords=kw,
-             sort=sort, contentType=typ, type=typ),
-        dict(base, keyword=kw),
-        dict(base, search=kw),
-        dict(base, query=kw),
-        {"searchTerms": [kw], "maxItems": 60},
-    ]
-    items, last_err = None, None
-    for payload in payloads:
+    payload = _apify_payload(q, typ, sort)
+    try:
+        req = urllib.request.Request(url, data=json.dumps(payload).encode(),
+                                     headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=130) as r:
+            items = json.loads(r.read().decode("utf-8", "replace"))
+    except urllib.error.HTTPError as e:
         try:
-            req = urllib.request.Request(url, data=json.dumps(payload).encode(),
-                                         headers={"Content-Type": "application/json"})
-            with urllib.request.urlopen(req, timeout=130) as r:
-                items = json.loads(r.read().decode("utf-8", "replace"))
-            break
-        except urllib.error.HTTPError as e:
-            last_err = e
-            if e.code not in (400, 422):  # auth/rate errors: retrying won't help
-                raise
-    if items is None:
-        raise last_err or RuntimeError("Apify returned no data")
+            body = e.read().decode("utf-8", "replace")
+        except Exception:
+            body = ""
+        snippet = body.replace(APIFY_TOKEN, "***")[:200] if APIFY_TOKEN else body[:200]
+        raise RuntimeError(f"Apify HTTP {e.code}: {snippet}".strip())
     if isinstance(items, dict):  # some actors wrap results
         items = items.get("items") or items.get("results") or items.get("data") or []
     out = [x for x in (_normalize_item(it) for it in items) if x]
     # Live results already match the keyword; only apply type/ai/sort locally.
-    return _filter_sort(out, "", typ, sort, ai)
+    result = _filter_sort(out, "", typ, sort, ai)
+    with _lock:
+        _APIFY_CACHE[key] = (time.time() + _APIFY_CACHE_TTL,
+                             [dict(x) for x in result])
+    return result
 
 def search(q, typ, sort="relevance", ai="all"):
     if APIFY_TOKEN:
@@ -946,7 +968,7 @@ async function run(countUsage){
  $('grid').innerHTML=d.results.length?d.results.map((a,i)=>{
   const on=isSaved(a);
   return '<article class="card"><div class="thumb">'+
-   (a.thumbnail?'<img src="'+esc(a.thumbnail)+'" alt="">':'<span style="font-size:64px">'+(ICONS[a.icon]||'🪪')+'</span>')+
+   ((a.thumbnailUrl||a.thumbnail)?'<img src="'+esc(a.thumbnailUrl||a.thumbnail)+'" alt="">':'<span style="font-size:64px">'+(ICONS[a.icon]||'🪪')+'</span>')+
    '<span class="type">'+esc(a.type)+'</span>'+(a.ai?'<span class="ai">● AI</span>':'')+
    '<button type="button" class="heart'+(on?' on':'')+'" data-i="'+i+'" title="Save">'+(on?'♥':'♡')+'</button></div>'+
    '<div class="body"><h3>'+esc(a.title)+'</h3>'+

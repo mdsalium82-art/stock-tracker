@@ -9,7 +9,7 @@ services:
       - key: APIFY_TOKEN
         sync: false
       - key: APIFY_ACTOR_ID
-        value: quarra~adobe-stock-scraper
+        value: cliqtomedia~adobe-stock-scraper
       - key: AUTH_SECRET
         sync: false
       - key: SUPABASE_URL
