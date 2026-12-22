@@ -456,14 +456,12 @@ body.dark .thumb{background:linear-gradient(135deg,#16294f,#3a2a1a)}
 .toggle button.on{background:var(--navy);color:#fff}
 body.dark .toggle button.on{background:var(--orange)}
 .plans{display:grid;grid-template-columns:repeat(3,1fr);gap:18px;text-align:left}
-.plan{background:var(--card);border:1px solid var(--line);border-radius:18px;padding:24px}
-.plan.hot{border:2px solid var(--orange)}
+.plan{background:var(--card);border:1px solid var(--line);border-radius:18px;padding:24px;position:relative}
 .plan h3{font-size:18px}.plan .price{font-size:36px;font-weight:800;margin:10px 0 2px}
 .plan .per{color:var(--mut);font-size:13.5px;margin-bottom:14px}
 .plan ul{list-style:none;display:grid;gap:9px;font-size:14.5px;color:var(--mut);margin-bottom:18px}
 .plan li::before{content:"✓ ";color:var(--orange);font-weight:800}
 .plan button{width:100%;padding:13px;border-radius:12px;border:1px solid var(--line);background:var(--card);color:var(--ink);font-weight:700;cursor:pointer}
-.plan.hot button{background:var(--orange);border-color:var(--orange);color:#fff}
 footer{color:var(--mut);font-size:13px;margin:34px 0 10px;text-align:center}
 .overlay{position:fixed;inset:0;background:rgba(4,14,34,.55);display:none;place-items:center;z-index:50;padding:16px}
 .overlay.show{display:grid}
@@ -474,8 +472,12 @@ footer{color:var(--mut);font-size:13px;margin:34px 0 10px;text-align:center}
 .modal .x{position:absolute;top:12px;right:14px;border:0;background:none;font-size:20px;cursor:pointer;color:var(--mut)}
 .modal .go{width:100%}
 .dashrow{display:flex;justify-content:space-between;padding:12px 2px;border-top:1px solid var(--line);font-size:15px;text-align:left}
-.plan{cursor:pointer;transition:border-color .15s,box-shadow .15s}
-.plan.sel{border:2px solid var(--orange);box-shadow:0 8px 26px rgba(255,90,0,.18)}
+.plan{cursor:pointer;transition:border-color .15s,box-shadow .15s,opacity .15s,filter .15s,background .15s}
+.plan.sel{border:3px solid var(--orange);background:linear-gradient(rgba(255,90,0,.09),rgba(255,90,0,.09)),var(--card);box-shadow:0 8px 26px rgba(255,90,0,.22);opacity:1;filter:none}
+.plan.sel button{background:var(--orange);border-color:var(--orange);color:#fff}
+.plan.dim{opacity:.45;filter:grayscale(.65)}
+.selmark{display:none;position:absolute;top:14px;right:14px;background:var(--orange);color:#fff;font-size:12px;font-weight:800;padding:5px 11px;border-radius:999px}
+.plan.sel .selmark{display:inline-block}
 .selectbar{display:none;gap:14px;align-items:center;justify-content:center;margin-top:20px;flex-wrap:wrap}
 .selectbar.show{display:flex}
 .selectbar .selinfo{font-weight:700}
@@ -581,14 +583,14 @@ footer{color:var(--mut);font-size:13px;margin:34px 0 10px;text-align:center}
    <button type="button" data-bill="annual">Annual</button>
   </div>
   <div class="plans">
-   <div class="plan" data-plan-card="free"><h3>Free</h3><div class="price">$0</div><div class="per">forever</div>
+   <div class="plan" data-plan-card="free"><span class="selmark">✓ Selected</span><h3>Free</h3><div class="price">$0</div><div class="per">forever</div>
     <ul><li>2 searches per day</li><li>Download counts</li><li>All content types</li></ul>
     <button data-plan="free">Start Free</button></div>
-   <div class="plan" data-plan-card="starter"><h3>Starter</h3><div class="price" data-m="$4" data-a="$40">$4</div>
+   <div class="plan" data-plan-card="starter"><span class="selmark">✓ Selected</span><h3>Starter</h3><div class="price" data-m="$4" data-a="$40">$4</div>
     <div class="per" data-m="per month" data-a="per year">per month</div>
     <ul><li>20 searches per day</li><li>Portfolio Tracker</li><li>Heat Map</li><li>Saved items</li></ul>
     <button data-plan="starter">Choose Starter</button></div>
-   <div class="plan hot" data-plan-card="pro"><h3>Pro <span class="pro">POPULAR</span></h3>
+   <div class="plan" data-plan-card="pro"><span class="selmark">✓ Selected</span><h3>Pro <span class="pro">POPULAR</span></h3>
     <div class="price" data-m="$8" data-a="$80">$8</div>
     <div class="per" data-m="per month" data-a="per year">per month</div>
     <ul><li>Unlimited searches</li><li>Trending best-sellers</li><li>Search by Image</li><li>CSV export</li></ul>
@@ -713,8 +715,12 @@ function planPriceText(plan){
 }
 function selectPlan(plan){
  selectedPlan=plan;
- document.querySelectorAll('[data-plan-card]').forEach(c=>
-  c.classList.toggle('sel',c.dataset.planCard===plan));
+ document.querySelectorAll('[data-plan-card]').forEach(c=>{
+  const on=c.dataset.planCard===plan;
+  c.classList.toggle('sel',on);
+  c.classList.toggle('dim',!on);
+  c.setAttribute('aria-pressed',on?'true':'false');
+ });
  $('selInfo').textContent='Selected: '+PLAN_LABEL[plan]+' · '+planPriceText(plan);
  $('continueBtn').textContent=plan==='free'?'Continue with Free':'Select '+PLAN_LABEL[plan];
  $('selectBar').classList.add('show');
