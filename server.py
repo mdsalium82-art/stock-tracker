@@ -969,6 +969,45 @@ body.dark .lbmedia{background:#16294f}
 #exportBtn{background:#16a34a;color:#fff;border:0;border-radius:10px;padding:11px 20px;font-weight:800;font-size:14.5px;cursor:pointer}
 #exportBtn:hover{background:#15803d}
 
+
+/* logged-out landing */
+#landing{display:none}
+body.guest #landing{display:block}
+body.guest #pillnav,body.guest #upgradeBtn{display:none}
+body.guest main>*{display:none!important}
+body.guest main>#pricing,body.guest main>footer{display:block!important}
+.lnav{display:none;gap:26px;margin:0 auto;font-weight:600;font-size:15px}
+.lnav a{text-decoration:none;padding:6px 2px}.lnav a.on{color:var(--orange);border-bottom:3px solid var(--orange)}
+body.guest .lnav{display:flex}
+.lhero{background:radial-gradient(900px 500px at 85% 20%,#7c3aed55,transparent),linear-gradient(120deg,#071a3d 20%,#2a1065 65%,#5b21b6);color:#fff;overflow:hidden}
+.lwrap{max-width:1240px;margin:0 auto;padding:64px 18px 90px;display:grid;grid-template-columns:1.05fr .95fr;gap:36px;align-items:center}
+.lpill{display:inline-block;border:1px solid #ffffff55;border-radius:999px;padding:7px 16px;font-weight:700;font-size:13.5px;margin-bottom:20px;background:#ffffff14}
+.lhero h1{font-size:52px;line-height:1.12;letter-spacing:-.02em}
+.lhero h1 .hl{color:#ff8a3d}
+.lhero p{color:#dbe4ff;font-size:18px;line-height:1.55;margin:18px 0 28px;max-width:540px}
+.lbtns{display:flex;gap:14px;flex-wrap:wrap}
+.lbtn{border:0;border-radius:14px;padding:16px 28px;font-size:16.5px;font-weight:800;cursor:pointer;background:linear-gradient(90deg,#ff5a00,#ff8a3d);color:#fff;box-shadow:0 10px 28px rgba(255,90,0,.35)}
+.lbtn.ghost2{background:transparent;border:1.5px solid #ffffff88;color:#fff;box-shadow:none}
+.lchecks{display:flex;gap:20px;flex-wrap:wrap;margin-top:30px;font-weight:600;font-size:14.5px}
+.lchecks span::before{content:"✓ ";color:#ff8a3d;font-weight:900}
+.laptop{background:#0b1026;border:2px solid #ffffff33;border-radius:18px;padding:18px;box-shadow:0 30px 70px rgba(0,0,0,.45);transform:perspective(900px) rotateY(-7deg) rotateX(2deg)}
+.laptop h4{font-size:15px;margin-bottom:4px}.laptop small{color:#a9bde0}
+.chart{display:flex;align-items:end;gap:9px;height:150px;margin:18px 0;border-bottom:2px solid #ffffff22;padding:0 6px}
+.chart i{flex:1;background:linear-gradient(180deg,#ff8a3d,#7c3aed);border-radius:7px 7px 0 0}
+.lstats{display:grid;grid-template-columns:repeat(3,1fr);gap:10px}
+.lstats div{background:#ffffff12;border-radius:12px;padding:12px}.lstats small{display:block}.lstats b{font-size:19px}
+.lfeat{max-width:1240px;margin:0 auto;padding:56px 18px 8px;text-align:center}
+.lfeat h2{font-size:36px}.lfeat h2 span{color:var(--orange)}
+.lfeat>p{color:var(--mut);font-size:17px;margin:10px 0 30px}
+.fgrid{display:grid;grid-template-columns:repeat(4,1fr);gap:18px;text-align:left}
+.fcard{background:var(--card);border:1px solid var(--line);border-radius:18px;padding:24px;box-shadow:0 6px 22px rgba(11,30,58,.06)}
+.fcard .fic{width:54px;height:54px;border-radius:14px;display:grid;place-items:center;font-size:26px;background:#fff3e8;margin-bottom:14px}
+.fcard h3{font-size:18px;margin-bottom:7px}.fcard p{color:var(--mut);line-height:1.5;font-size:14.5px}
+.lcta{display:flex;gap:14px;justify-content:center;flex-wrap:wrap;margin:34px 0 10px}
+.lcta .ghost2{color:var(--ink);border-color:var(--line)}
+@media(max-width:900px){.lwrap{grid-template-columns:1fr;padding-top:42px}.lhero h1{font-size:36px}.fgrid{grid-template-columns:1fr 1fr}.lnav{display:none!important}}
+@media(max-width:560px){.fgrid{grid-template-columns:1fr}.lfeat h2{font-size:27px}}
+
 @media(max-width:1100px){.grid{grid-template-columns:repeat(2,minmax(0,1fr))!important}.stats{grid-template-columns:repeat(2,1fr)}.plans{grid-template-columns:1fr}}
 @media(max-width:700px){main{padding:22px 13px}h1{font-size:29px}
 .grid{grid-template-columns:1fr!important}.card{width:100%;min-width:0}
@@ -984,6 +1023,7 @@ body.dark .lbmedia{background:#16294f}
 </style></head><body>
 <header class="top"><div class="topin">
  <a class="logo" href="/"><span class="mark">📈</span>Stock Tracker</a>
+ <nav class="lnav"><a class="on" href="#landing">Home</a><a href="#lfeatures">Features</a><a href="#pricing">Pricing</a><a href="#lfeatures">How It Works</a><a href="mailto:mdsalium82@gmail.com">Contact</a></nav>
  <nav class="pillnav" id="pillnav">
   <button class="on" data-nav="search">🔍 Search</button>
   <button data-nav="trending">🔥 Trending</button>
@@ -994,6 +1034,33 @@ body.dark .lbmedia{background:#16294f}
   <span id="authArea"></span>
  </div>
 </div></header>
+<section id="landing">
+ <div class="lhero"><div class="lwrap">
+  <div><span class="lpill">📈 For Adobe Stock Contributors</span>
+   <h1>Track, Analyze &amp; Grow Your <span class="hl">Adobe Stock</span> Portfolio</h1>
+   <p>Discover Adobe Stock trends, analyze top-performing assets, check competitors and make data-driven content that sells.</p>
+   <div class="lbtns"><button class="lbtn" data-lact="signup" type="button">Get Started Free →</button>
+   <button class="lbtn ghost2" data-lact="features" type="button">▶ See How It Works</button></div>
+   <div class="lchecks"><span>Portfolio Analytics</span><span>Market Trends</span><span>Competitor Insights</span><span>Best Selling Assets</span></div>
+  </div>
+  <div class="laptop"><small>📈 Stock Tracker</small><h4>Adobe Stock Analytics</h4>
+   <div class="chart"><i style="height:28%"></i><i style="height:40%"></i><i style="height:36%"></i><i style="height:55%"></i><i style="height:64%"></i><i style="height:78%"></i><i style="height:92%"></i><i style="height:100%"></i></div>
+   <div class="lstats"><div><small>Total Results</small><b>217,539</b></div><div><small>Top Downloads</small><b>41,234</b></div><div><small>Searches / day</small><b>Free: 2</b></div></div>
+  </div>
+ </div></div>
+ <div class="lfeat" id="lfeatures">
+  <h2>Everything You Need to Succeed on <span>Adobe Stock</span></h2>
+  <p>Powerful tools and insights to help you create, upload and sell smarter.</p>
+  <div class="fgrid">
+   <div class="fcard"><div class="fic">📊</div><h3>Trend Analysis</h3><p>Discover what's trending on Adobe Stock.</p></div>
+   <div class="fcard"><div class="fic">👥</div><h3>Competitor Insights</h3><p>Analyze top contributors and their strategies.</p></div>
+   <div class="fcard"><div class="fic">💼</div><h3>Portfolio Analytics</h3><p>Track your performance and portfolio growth.</p></div>
+   <div class="fcard"><div class="fic">🔥</div><h3>Best Selling Assets</h3><p>Find high-demand content ideas and niches.</p></div>
+  </div>
+  <div class="lcta"><button class="lbtn" data-lact="signup" type="button">👤 Create Free Account →</button>
+  <button class="lbtn ghost2" data-lact="login" type="button">▶ Log In</button></div>
+ </div>
+</section>
 <main>
  <section class="hero" id="heroSec">
   <h1>Track Adobe Stock <span class="hl">Downloads</span></h1>
@@ -1937,6 +2004,7 @@ function avatarHtml(u,big){
 }
 function renderAuth(){
  const area=$('authArea');const u=me&&me.user;
+ document.body.classList.toggle('guest',!u&&!window.__appForced);
  if(u){
   area.innerHTML='<span class="profilewrap">'+
    '<button class="avatarbtn" id="profileBtn" type="button" aria-haspopup="true" aria-expanded="false" title="'+esc(u.name||u.email)+'">'+
@@ -1963,7 +2031,7 @@ function renderAuth(){
    menu.classList.remove('show');
    await fetch('/api/logout',{method:'POST'});
    if(window.google&&google.accounts&&google.accounts.id)google.accounts.id.disableAutoSelect();
-   await fetchMe();
+   window.__appForced=false;await fetchMe();window.scrollTo({top:0});
    openModal('👋','Logged out','You have been logged out.','','OK',()=>{});
   };
  }else{
@@ -2023,6 +2091,7 @@ async function afterAuth(title){
  await fetchMe();
  if(pendingPlanAfterAuth){const p=pendingPlanAfterAuth;pendingPlanAfterAuth=null;
   selectPlan(p);startCheckout(p);return}
+ if(!searched)run(false);
  openModal('✅',title,'You are on the '+(me.user?me.user.plan:'free')+' plan.','',
   'Start searching',()=>window.scrollTo({top:0,behavior:'smooth'}));
 }
@@ -2059,14 +2128,21 @@ window.onGoogleLibraryLoad=initGoogle;
 let googleTries=0;
 const googleTimer=setInterval(()=>{initGoogle();
  if(googleReady||++googleTries>40||!ST_GOOGLE_ID)clearInterval(googleTimer)},250);
-renderRecent();renderSaved();emptyState();fetchMe();renderTracked();
-(function(){
+document.querySelectorAll('[data-lact]').forEach(b=>b.onclick=()=>{
+ if(b.dataset.lact==='signup')openAuth('signup');
+ else if(b.dataset.lact==='login')openAuth('login');
+ else $('lfeatures').scrollIntoView({behavior:'smooth'});});
+renderRecent();renderSaved();emptyState();renderTracked();
+(async function(){
  const u=new URLSearchParams(location.search);
  const cid=extractContributorId(u.get('contributor')||'');
  const aid=extractAssetId(u.get('asset')||'');
+ if(cid||aid)window.__appForced=true;
+ await fetchMe();
  if(cid){showSection('portfolio');runProfile(cid,true)}
  else if(aid){$('q').value=aid;run(true,false,{asset:aid})}
- else run(false);  // home first load: Recent downloads feed, quota count=0
+ else if(me&&me.user)run(false);  // logged in: Recent downloads feed
+ // logged out: landing page only, no feed fetch
 })();
 </script></body></html>"""
 
