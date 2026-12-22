@@ -799,6 +799,15 @@ body.dark .kwbox{background:#1a2b16;border-color:#3f6212}
 .portform .in{flex:1;min-width:240px;display:flex;align-items:center;gap:8px;border:1.5px solid var(--line);border-radius:12px;padding:0 14px;background:var(--card)}
 .portform input{flex:1;border:0;outline:0;background:transparent;color:var(--ink);font-size:15px;padding:13px 0;min-width:0}
 .tracked{display:flex;gap:8px;flex-wrap:wrap;margin-top:14px}
+.imgsearch{margin-top:22px;padding-top:20px;border-top:1px solid var(--line)}
+.imgsearch h3{font-size:18px;margin-bottom:6px}
+.imgrow{display:flex;gap:10px;flex-wrap:wrap;margin-top:12px;align-items:stretch}
+.imgrow .in{flex:1;min-width:240px;display:flex;align-items:center;gap:8px;border:1.5px solid var(--line);border-radius:12px;padding:0 14px;background:var(--card)}
+.imgrow input[type=text]{flex:1;border:0;outline:0;background:transparent;color:var(--ink);font-size:15px;padding:13px 0;min-width:0}
+.imgfile{display:inline-flex;align-items:center;gap:8px;border:1.5px dashed var(--line);border-radius:12px;padding:0 18px;min-height:52px;cursor:pointer;font-weight:700;color:var(--ink)}
+.imgfile input{display:none}
+#imgPreview{display:none;max-width:100%;max-height:220px;border-radius:14px;margin-top:14px;border:1px solid var(--line)}
+#imgPreview.show{display:block}
 .profilehead{display:none;background:linear-gradient(120deg,#071a3d,#123a7a);color:#fff;border-radius:18px;padding:20px;margin:0 0 18px}
 .profilehead.show{display:block}
 .profilehead h2{font-size:24px;margin-bottom:4px}
@@ -944,17 +953,17 @@ body.dark .lbmedia{background:#16294f}
  </div>
 </div></header>
 <main>
- <section class="hero">
+ <section class="hero" id="heroSec">
   <h1>Track Adobe Stock <span class="hl">Downloads</span></h1>
   <p class="tag">Search any keyword and see what actually sells — downloads, monthly performance and competition before you design.</p>
   <span class="badge" id="badge"__BADGE_STYLE__>Sample data — live data coming soon</span>
  </section>
- <section class="searchcard">
+ <section class="searchcard" id="searchSec">
   <form class="bar" id="f">
    <div class="in">🔍<input id="q" placeholder="Search keyword, e.g. id card icon" autocomplete="off">
    <button type="button" class="paste" id="pasteBtn">Paste</button></div>
    <button class="go" type="submit">Search</button>
-   <button type="button" class="ghost" id="imgBtn">🖼 Search by Image <span class="pro">PRO</span></button>
+   <button type="button" class="ghost" id="imgBtn">🖼 Search by Image</button>
    <button type="button" class="ghost" id="savedBtn">♥ Saved</button>
   </form>
   <p class="hint">💡 Paste an <b>Asset ID</b> or Adobe asset link above to see that single asset's downloads. Track a contributor in <b>Portfolio</b>.</p>
@@ -1007,6 +1016,19 @@ body.dark .lbmedia{background:#16294f}
    <button class="go" type="submit">Track Profile</button>
   </form>
   <div class="tracked" id="trackedList"></div>
+  <div class="imgsearch" id="imgSearch">
+   <h3>🖼 Search by Image</h3>
+   <p style="color:var(--mut)">Upload an image or paste an image link — similar assets and their downloads will show below.</p>
+   <div class="imgrow">
+    <label class="imgfile">📁 Choose image<input type="file" id="imgFile" accept="image/*"></label>
+    <div class="in">🔗<input type="text" id="imgUrl" placeholder="…or paste image URL" autocomplete="off"></div>
+   </div>
+   <img id="imgPreview" alt="Selected image preview">
+   <div class="imgrow">
+    <div class="in">🔍<input type="text" id="imgKw" placeholder="Keywords from the image (edit if needed)" autocomplete="off"></div>
+    <button class="go" type="button" id="imgGo">Find Similar</button>
+   </div>
+  </div>
  </section>
  <section class="profilehead" id="profileHead"></section>
  <section class="toolbar" id="toolbar" style="display:none">
@@ -1050,7 +1072,7 @@ body.dark .lbmedia{background:#16294f}
     <button data-plan="free">Start Free</button></div>
    <div class="plan" data-plan-card="starter"><span class="selmark">✓ Selected</span><h3>Starter</h3><div class="price" data-m="$4" data-a="$40">$4</div>
     <div class="per" data-m="per month" data-a="per year">per month</div>
-    <ul><li>20 searches per day</li><li>Portfolio Tracker</li><li>Heat Map</li><li>Saved items</li></ul>
+    <ul><li>20 searches per day</li><li>Portfolio Tracker</li><li>Saved items</li></ul>
     <button data-plan="starter">Choose Starter</button></div>
    <div class="plan" data-plan-card="pro"><span class="selmark">✓ Selected</span><h3>Pro <span class="pro">POPULAR</span></h3>
     <div class="price" data-m="$8" data-a="$80">$8</div>
@@ -1165,15 +1187,28 @@ function proModal(feature){
   'Upgrade to Starter or Pro to unlock '+feature+', more daily searches and full download analytics. Free plan includes 2 searches per day.');
 }
 $('upgradeBtn').onclick=()=>$('pricing').scrollIntoView({behavior:'smooth'});
-$('imgBtn').onclick=()=>proModal('Search by Image');
+$('imgBtn').onclick=()=>{openPortfolio();
+ setTimeout(()=>$('imgSearch').scrollIntoView({behavior:'smooth',block:'start'}),350);};
+let currentSection='search';
+function showSection(name){
+ currentSection=name;
+ document.querySelectorAll('#pillnav button').forEach(x=>x.classList.toggle('on',x.dataset.nav===name));
+ const search=name==='search';
+ $('heroSec').style.display=search?'':'none';
+ $('searchSec').style.display=search?'':'none';
+ $('tabs').style.display=search?'':'none';
+ renderRecent();
+ $('trendingPanel').classList.toggle('show',name==='trending');
+ $('portfolioPanel').classList.toggle('show',name==='portfolio');
+ if(name!=='portfolio')$('profileHead').classList.remove('show');
+ else if($('profileHead').innerHTML)$('profileHead').classList.add('show');
+ window.scrollTo({top:0,behavior:'smooth'});
+}
 $('pillnav').addEventListener('click',e=>{
  const b=e.target.closest('button');if(!b)return;
- document.querySelectorAll('#pillnav button').forEach(x=>x.classList.remove('on'));
- b.classList.add('on');
- if(b.dataset.nav==='pro')proModal(b.dataset.feature);
- else if(b.dataset.nav==='trending')openTrending();
+ if(b.dataset.nav==='trending')openTrending();
  else if(b.dataset.nav==='portfolio')openPortfolio();
- else window.scrollTo({top:0,behavior:'smooth'});
+ else showSection('search');
 });
 async function openDashboard(){
  await fetchMe();
@@ -1285,7 +1320,7 @@ function renderRecent(){
  const rec=store.get('recent',[]);
  const row=$('recentRow');
  if(!rec.length){row.style.display='none';row.innerHTML='';return}
- row.style.display='flex';
+ row.style.display=(typeof currentSection==='undefined'||currentSection==='search')?'flex':'none';
  row.innerHTML='<span class="lab">Recent Searches:</span>'+
   rec.map(r=>'<button type="button" class="chip" data-q="'+esc(r)+'">'+esc(r)+'</button>').join('')+
   '<button type="button" class="clear" id="clearRecent">Clear</button>';
@@ -1493,20 +1528,18 @@ function runTrending(q){
  run(true);
 }
 function openTrending(){
- const p=$('trendingPanel');p.classList.add('show');
- $('portfolioPanel').classList.remove('show');
+ showSection('trending');
+ const p=$('trendingPanel');
  $('trendChips').innerHTML=TRENDING.map(t=>
   '<button type="button" class="chip" data-trend="'+esc(t[1])+'">'+t[0]+' '+esc(t[1])+'</button>').join('');
- p.scrollIntoView({behavior:'smooth'});
  if(!trendingLoaded){trendingLoaded=true;runTrending('icon');}  // Trending now: top downloaded
 }
 $('trendChips').addEventListener('click',e=>{
  const c=e.target.closest('[data-trend]');if(c)runTrending(c.dataset.trend);
 });
 function openPortfolio(){
- $('trendingPanel').classList.remove('show');
- const p=$('portfolioPanel');p.classList.add('show');renderTracked();
- p.scrollIntoView({behavior:'smooth'});setTimeout(()=>$('portInput').focus(),300);
+ showSection('portfolio');renderTracked();
+ setTimeout(()=>$('portInput').focus(),300);
 }
 function trackedList(){return store.get('profiles',[])}
 function renderTracked(){
@@ -1529,6 +1562,53 @@ $('portForm').addEventListener('submit',e=>{
  if(!id){showToast('Paste a contributor link or ID');return}
  runProfile(id,true);
 });
+// Search by Image (in Portfolio, together with profile link)
+const IMG_STOP=new Set(['img','image','images','photo','picture','stock','adobe','download','file','jpg','jpeg','png','webp','gif','svg','copy','final','new','the','and','for','with','www','com','http','https']);
+function keywordsFromName(name){
+ let s=String(name||'');
+ try{s=decodeURIComponent(s)}catch(e){}
+ s=s.split(/[?#]/)[0].split('/').pop().replace(/\.[a-z0-9]{2,5}$/i,'');
+ const words=s.toLowerCase().split(/[^a-z0-9]+/)
+  .filter(w=>w.length>1&&!/^\d+$/.test(w)&&!IMG_STOP.has(w));
+ return [...new Set(words)].slice(0,6).join(' ');
+}
+function showImgPreview(src){
+ const p=$('imgPreview');
+ if(src){p.src=src;p.classList.add('show')}else{p.removeAttribute('src');p.classList.remove('show')}
+}
+$('imgFile').addEventListener('change',e=>{
+ const f=e.target.files&&e.target.files[0];if(!f)return;
+ $('imgUrl').value='';
+ const kw=keywordsFromName(f.name);
+ if(kw)$('imgKw').value=kw;
+ const rd=new FileReader();
+ rd.onload=()=>showImgPreview(rd.result);
+ rd.readAsDataURL(f);
+ if(!kw){showToast('Type keywords for this image');$('imgKw').focus()}
+});
+$('imgUrl').addEventListener('input',()=>{
+ const u=$('imgUrl').value.trim();
+ if(!u){showImgPreview('');return}
+ showImgPreview(u);
+ const kw=keywordsFromName(u);
+ if(kw)$('imgKw').value=kw;
+});
+function runImageSearch(){
+ let kw=$('imgKw').value.trim();
+ if(!kw)kw=keywordsFromName($('imgUrl').value)||
+  keywordsFromName(($('imgFile').files[0]||{}).name);
+ if(!kw){
+  showToast('Type keywords from the image first');
+  $('imgKw').focus();return;
+ }
+ $('imgKw').value=kw;
+ $('q').value=kw;
+ $('sort').value='most_downloaded';$('tbSort').value='most_downloaded';
+ run(true);  // results render below the Portfolio panel
+ setTimeout(()=>$('toolbar').scrollIntoView({behavior:'smooth',block:'start'}),600);
+}
+$('imgGo').onclick=runImageSearch;
+$('imgKw').addEventListener('keydown',e=>{if(e.key==='Enter'){e.preventDefault();runImageSearch()}});
 function saveTracked(id,patch){
  const prev=trackedList().find(x=>x.id===id)||{};
  const clean={};Object.keys(patch||{}).forEach(k=>{if(patch[k]!==undefined)clean[k]=patch[k]});
@@ -1924,7 +2004,7 @@ renderRecent();renderSaved();emptyState();fetchMe();renderTracked();
  const u=new URLSearchParams(location.search);
  const cid=extractContributorId(u.get('contributor')||'');
  const aid=extractAssetId(u.get('asset')||'');
- if(cid){$('portfolioPanel').classList.add('show');runProfile(cid,true)}
+ if(cid){showSection('portfolio');runProfile(cid,true)}
  else if(aid){$('q').value=aid;run(true,false,{asset:aid})}
 })();
 </script></body></html>"""
