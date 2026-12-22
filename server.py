@@ -937,8 +937,6 @@ body.dark .lbmedia{background:#16294f}
   <button class="on" data-nav="search">🔍 Search</button>
   <button data-nav="trending">🔥 Trending</button>
   <button data-nav="portfolio">💼 Portfolio</button>
-  <button data-nav="tools">🛠 Tools</button>
-  <button data-nav="blog">✎ Blog</button>
  </nav>
  <div class="right">
   <button class="btn orange" id="upgradeBtn">UPGRADE</button>
@@ -1175,10 +1173,6 @@ $('pillnav').addEventListener('click',e=>{
  if(b.dataset.nav==='pro')proModal(b.dataset.feature);
  else if(b.dataset.nav==='trending')openTrending();
  else if(b.dataset.nav==='portfolio')openPortfolio();
- else if(b.dataset.nav==='tools')openModal('🛠','Contributor Tools',
-   'Keyword helper, title checker and CSV export are coming soon. Search and saved items work today.','','OK',()=>{});
- else if(b.dataset.nav==='blog')openModal('✎','Blog',
-   'Guides on finding low-competition niches are coming soon.','','OK',()=>{});
  else window.scrollTo({top:0,behavior:'smooth'});
 });
 async function openDashboard(){
