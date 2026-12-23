@@ -1375,7 +1375,8 @@ const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&
 let type='all', ai='all', searched=false, lastResults=[], page=1, hasNext=false, lastTotal=0;
 const store={
  get(k,d){try{return JSON.parse(localStorage.getItem('st_'+k))??d}catch(e){return d}},
- set(k,v){try{localStorage.setItem('st_'+k,JSON.stringify(v))}catch(e){}}
+ set(k,v){try{localStorage.setItem('st_'+k,JSON.stringify(v))}catch(e){}},
+ remove(k){try{localStorage.removeItem('st_'+k)}catch(e){}}
 };
 if(store.get('dark',false))document.body.classList.add('dark');
 function darkLabel(){return document.body.classList.contains('dark')?'☀️ Light mode':'🌙 Dark mode'}
@@ -1439,6 +1440,25 @@ function showSection(name){
  if(name!=='trending')trendingLoaded=false;  // re-entering Trending reloads it
  if(search)emptyState();
  window.scrollTo({top:0,behavior:'smooth'});
+}
+// Logout/login start from a clean, empty Search home: keyword, filters,
+// portfolio/image inputs, results/stat boxes and Recent Searches from
+// the previous session never carry over.
+function resetSearchState(){
+ store.remove('recent');
+ $('q').value='';$('portInput').value='';
+ $('imgUrl').value='';$('imgKw').value='';$('imgFile').value='';showImgPreview('');
+ $('sort').value='relevance';$('tbSort').value='relevance';
+ type='all';$('ctype').value='all';$('tbType').value='all';
+ document.querySelectorAll('.tab').forEach(x=>x.classList.toggle('on',x.dataset.t==='all'));
+ ai='all';
+ document.querySelectorAll('#aiRadios button').forEach(x=>x.classList.toggle('on',x.dataset.ai==='all'));
+ currentMode={};trendingLoaded=false;
+ $('savedPanel').classList.remove('show');
+ $('lightbox').classList.remove('show');document.body.style.overflow='';
+ history.replaceState(null,'','/');
+ showSection('search');  // clears results UI + shows empty prompt
+ renderRecent();         // recent list is gone, row stays hidden
 }
 $('pillnav').addEventListener('click',e=>{
  const b=e.target.closest('button');if(!b)return;
@@ -2158,9 +2178,11 @@ function renderAuth(){
   $('menuDarkBtn').onclick=()=>toggleDark();
   $('logoutBtn').onclick=async()=>{
    menu.classList.remove('show');
-   await fetch('/api/logout',{method:'POST'});
+   try{await fetch('/api/logout',{method:'POST'})}catch(e){}
    if(window.google&&google.accounts&&google.accounts.id)google.accounts.id.disableAutoSelect();
-   window.__appForced=false;await fetchMe();window.scrollTo({top:0});
+   window.__appForced=false;
+   resetSearchState();  // previous searches/results/recent are gone
+   await fetchMe();window.scrollTo({top:0});
    openModal('👋','Logged out','You have been logged out.','','OK',()=>{});
   };
  }else{
@@ -2257,10 +2279,10 @@ $('authForm').addEventListener('submit',async e=>{
 });
 async function afterAuth(title){
  $('authOverlay').classList.remove('show');
+ resetSearchState();  // login always lands on empty search
  await fetchMe();
  if(pendingPlanAfterAuth){const p=pendingPlanAfterAuth;pendingPlanAfterAuth=null;
   selectPlan(p);startCheckout(p);return}
- if(!searched)emptyState();
  openModal('✅',title,'You are on the '+(me.user?me.user.plan:'free')+' plan.','',
   'Start searching',()=>window.scrollTo({top:0,behavior:'smooth'}));
 }
