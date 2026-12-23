@@ -32,6 +32,17 @@ OWNER_EMAIL = os.environ.get("OWNER_EMAIL", "mdsalium82@gmail.com").strip().lowe
 UPI_ID = os.environ.get("UPI_ID", "").strip()
 PAYPAL_EMAIL = os.environ.get("PAYPAL_EMAIL", "mdsalium82@gmail.com").strip()
 GOOGLE_CLIENT_ID = os.environ.get("GOOGLE_CLIENT_ID", "").strip()
+# Forgot-password email OTP via Brevo HTTPS API (Render free blocks SMTP).
+# Set BREVO_API_KEY + OTP_FROM_EMAIL (a Brevo-verified sender) in Render;
+# without them the forgot flow replies with a clear "setup needed" message.
+BREVO_API_KEY = os.environ.get("BREVO_API_KEY", "").strip()
+OTP_FROM_EMAIL = (os.environ.get("OTP_FROM_EMAIL", "").strip()
+                  or os.environ.get("BREVO_FROM_EMAIL", "").strip())
+OTP_FROM_NAME = os.environ.get("OTP_FROM_NAME", "Stock Tracker").strip() or "Stock Tracker"
+RESET_OTP_TTL = 600        # code valid 10 minutes
+RESET_OTP_COOLDOWN = 60    # min seconds between codes for one email
+RESET_OTP_MAX_SENDS = 5    # codes per email per hour
+RESET_OTP_MAX_ATTEMPTS = 5 # wrong-code tries before the code is burned
 USERS_FILE = os.environ.get("USERS_FILE", os.path.join(
     os.path.dirname(os.path.abspath(__file__)), "users.json"))
 PLAN_LIMITS = {"guest": 2, "free": 2, "starter": 20, "pro": None}  # None = unlimited
@@ -241,6 +252,119 @@ def public_user(user):
             "search_limit": PLAN_LIMITS[plan],
             "disabled": is_disabled(user),
             "owner": user["email"].lower() == OWNER_EMAIL}
+
+# ---- forgot password: email OTP (hashed at rest, one-time) ----
+_reset_otps = {}   # email -> {hash, exp, attempts}; code itself never stored
+_reset_sends = {}  # email -> [send timestamps] for cooldown/hourly cap
+
+def _brevo_configured():
+    return bool(BREVO_API_KEY and OTP_FROM_EMAIL)
+
+def _otp_hash(email, code):
+    return hmac.new(AUTH_SECRET, f"reset:{email}:{code}".encode(),
+                    hashlib.sha256).hexdigest()
+
+def _send_reset_email(email, code):
+    """Send the OTP through Brevo. Raises RuntimeError on any failure.
+    The code and API key are never logged or returned to the browser."""
+    mins = RESET_OTP_TTL // 60
+    payload = {
+        "sender": {"name": OTP_FROM_NAME, "email": OTP_FROM_EMAIL},
+        "to": [{"email": email}],
+        "subject": f"Your Stock Tracker password reset code: {code}",
+        "textContent": (f"Your Stock Tracker password reset code is {code}.\n\n"
+                        f"It expires in {mins} minutes. "
+                        "If you did not ask for this code, ignore this email."),
+        "htmlContent": ("<p>Your Stock Tracker password reset code is:</p>"
+                        f"<p style='font-size:32px;font-weight:bold;letter-spacing:6px'>{code}</p>"
+                        f"<p>It expires in {mins} minutes. "
+                        "If you did not ask for this code, ignore this email.</p>"),
+    }
+    req = urllib.request.Request(
+        "https://api.brevo.com/v3/smtp/email",
+        data=json.dumps(payload).encode(), method="POST",
+        headers={"api-key": BREVO_API_KEY, "Content-Type": "application/json",
+                 "Accept": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=15) as r:
+            if r.status not in (200, 201):
+                raise RuntimeError(f"Brevo HTTP {r.status}")
+    except RuntimeError:
+        raise
+    except Exception as e:
+        raise RuntimeError(f"Brevo send failed: {type(e).__name__}")
+
+def request_password_reset(email, sender=None):
+    """Return (status, payload). Generic success whether or not the
+    account exists, so the endpoint cannot be used to probe emails."""
+    email = str(email or "").strip().lower()
+    if not re.match(r"^[^@\s]+@[^@\s]+\.[^@\s]+$", email):
+        return 400, {"error": "Enter a valid email address."}
+    if not _brevo_configured():
+        return 503, {"error": "Password reset email is not set up yet. "
+                              "The site owner must add BREVO_API_KEY and "
+                              "OTP_FROM_EMAIL in Render Environment, then redeploy."}
+    now = time.time()
+    with _lock:
+        sends = [t for t in _reset_sends.get(email, []) if now - t < 3600]
+        if sends and now - sends[-1] < RESET_OTP_COOLDOWN:
+            wait = int(RESET_OTP_COOLDOWN - (now - sends[-1])) + 1
+            return 429, {"error": f"Please wait {wait} seconds before asking for a new code."}
+        if len(sends) >= RESET_OTP_MAX_SENDS:
+            return 429, {"error": "Too many reset codes requested. Try again after an hour."}
+        sends.append(now); _reset_sends[email] = sends
+    try:
+        user = user_get(email)
+    except Exception:
+        return 500, {"error": "Account storage error. Try again."}
+    if user and not is_disabled(user):
+        code = f"{secrets.randbelow(1000000):06d}"
+        with _lock:
+            _reset_otps[email] = {"hash": _otp_hash(email, code),
+                                  "exp": now + RESET_OTP_TTL, "attempts": 0}
+        try:
+            (sender or _send_reset_email)(email, code)
+        except Exception:
+            with _lock:
+                _reset_otps.pop(email, None)
+            return 502, {"error": "Could not send the reset email. Try again later."}
+    return 200, {"ok": True,
+                 "message": "If an account exists for this email, a 6-digit "
+                            "code has been sent. It expires in 10 minutes."}
+
+def reset_password_with_otp(email, code, pw):
+    """Return (status, payload, user_or_None). One-time: the code is
+    deleted on success, on expiry, and after too many wrong tries."""
+    email = str(email or "").strip().lower()
+    code = str(code or "").strip()
+    pw = str(pw or "")
+    if len(pw) < 6:
+        return 400, {"error": "New password must be at least 6 characters."}, None
+    if not re.fullmatch(r"\d{6}", code):
+        return 400, {"error": "Enter the 6-digit code from your email."}, None
+    invalid = (400, {"error": "Wrong or expired code. Ask for a new code."}, None)
+    with _lock:
+        entry = _reset_otps.get(email)
+        if not entry:
+            return invalid
+        if entry["exp"] < time.time():
+            _reset_otps.pop(email, None); return invalid
+        if not hmac.compare_digest(entry["hash"], _otp_hash(email, code)):
+            entry["attempts"] += 1
+            if entry["attempts"] >= RESET_OTP_MAX_ATTEMPTS:
+                _reset_otps.pop(email, None)
+            return invalid
+        _reset_otps.pop(email, None)  # one-time use
+    try:
+        user = user_get(email)
+        if not user or is_disabled(user):
+            return invalid
+        updated = user_update(email, {"password_hash": hash_password(pw)})
+    except Exception:
+        return 500, {"error": "Account storage error. Try again."}, None
+    if not updated:
+        return invalid
+    return 200, {"ok": True, "user": public_user(updated)}, updated
 
 def checkout_info(plan, billing, email):
     pr = PLAN_PRICES[plan]
@@ -1116,15 +1240,14 @@ body.guest .lnav{display:flex}
   <div class="tracked" id="trackedList"></div>
   <div class="imgsearch" id="imgSearch">
    <h3>🖼 Search by Image</h3>
-   <p style="color:var(--mut)">Upload an image or paste an image link — similar assets and their downloads will show below.</p>
+   <p style="color:var(--mut)">Upload an image or paste an image link, check the keywords, then press Enter to search.</p>
    <div class="imgrow">
     <label class="imgfile">📁 Choose image<input type="file" id="imgFile" accept="image/*"></label>
     <div class="in">🔗<input type="text" id="imgUrl" placeholder="…or paste image URL" autocomplete="off"></div>
    </div>
    <img id="imgPreview" alt="Selected image preview">
    <div class="imgrow">
-    <div class="in">🔍<input type="text" id="imgKw" placeholder="Keywords from the image (edit if needed)" autocomplete="off"></div>
-    <button class="go" type="button" id="imgGo">Find Similar</button>
+    <div class="in">🔍<input type="text" id="imgKw" placeholder="Keywords from the image — press Enter to search" autocomplete="off"></div>
    </div>
   </div>
  </section>
@@ -1204,7 +1327,9 @@ body.guest .lnav{display:flex}
  <p id="authSub">Free account: 2 searches every day.</p>
  <form class="authform" id="authForm">
   <label>Email<input id="authEmail" type="email" required autocomplete="email" placeholder="you@example.com"></label>
-  <label>Password<span class="passwrap"><input id="authPass" type="password" required minlength="6" autocomplete="current-password" placeholder="At least 6 characters"><button class="passeye" id="passEye" type="button" aria-label="Show password" title="Show password">👁️</button></span></label>
+  <label id="authCodeWrap" style="display:none">Email code<input id="authCode" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="6" placeholder="6-digit code from your email"></label>
+  <label id="authPassWrap"><span id="authPassLabel">Password</span><span class="passwrap"><input id="authPass" type="password" required minlength="6" autocomplete="current-password" placeholder="At least 6 characters"><button class="passeye" id="passEye" type="button" aria-label="Show password" title="Show password">👁️</button></span></label>
+  <div class="authswitch" id="forgotRow" style="display:none;text-align:right"><button type="button" id="forgotBtn">Forgot password?</button></div>
   <div class="autherr" id="authErr"></div>
   <button class="go" id="authSubmit" type="submit">Sign Up</button>
   <div class="authswitch" id="authSwitch"></div>
@@ -1288,6 +1413,18 @@ $('upgradeBtn').onclick=()=>$('pricing').scrollIntoView({behavior:'smooth'});
 $('imgBtn').onclick=()=>{openPortfolio();
  setTimeout(()=>$('imgSearch').scrollIntoView({behavior:'smooth',block:'start'}),350);};
 let currentSection='search';
+// Switching sections clears the previous section's results: stat boxes,
+// toolbar, pager, count and design cards never carry over. Portfolio
+// shows only Portfolio Tracker + Search by Image (tracked-profile or
+// image-search results appear only after the user runs them there);
+// designs belong to Search (after a search) and Trending.
+function clearResultsUI(){
+ $('stats').style.display='none';$('toolbar').style.display='none';
+ $('pager').style.display='none';$('count').textContent='';
+ $('grid').innerHTML='';
+ $('profileHead').classList.remove('show');$('profileHead').innerHTML='';
+ selected.clear();lastResults=[];lastTotal=0;hasNext=false;page=1;searched=false;
+}
 function showSection(name){
  currentSection=name;
  document.querySelectorAll('#pillnav button').forEach(x=>x.classList.toggle('on',x.dataset.nav===name));
@@ -1298,8 +1435,9 @@ function showSection(name){
  renderRecent();
  $('trendingPanel').classList.toggle('show',name==='trending');
  $('portfolioPanel').classList.toggle('show',name==='portfolio');
- if(name!=='portfolio')$('profileHead').classList.remove('show');
- else if($('profileHead').innerHTML)$('profileHead').classList.add('show');
+ clearResultsUI();
+ if(name!=='trending')trendingLoaded=false;  // re-entering Trending reloads it
+ if(search)emptyState();
  window.scrollTo({top:0,behavior:'smooth'});
 }
 $('pillnav').addEventListener('click',e=>{
@@ -1483,6 +1621,7 @@ $('grid').addEventListener('change',e=>{
 });
 function emptyState(){
  $('stats').style.display='none';$('count').textContent='';$('toolbar').style.display='none';$('pager').style.display='none';selected.clear();lastResults=[];lastTotal=0;hasNext=false;
+ if(currentSection==='portfolio'){$('grid').innerHTML='';return}  // Portfolio: panel only, no prompt/designs
  $('grid').innerHTML='<div class="empty"><h3>Write a keyword to search</h3>'+
   '<p>Type a keyword above and press Search. Popular Searches:</p><div class="chips" style="justify-content:center;margin-top:14px">'+
   POPULAR.map(p=>'<button type="button" class="chip pop" data-q="'+p+'">'+p+'</button>').join('')+
@@ -1703,10 +1842,9 @@ function runImageSearch(){
  $('imgKw').value=kw;
  $('q').value=kw;
  $('sort').value='most_downloaded';$('tbSort').value='most_downloaded';
- run(true);  // results render below the Portfolio panel
+ run(true);  // Enter in the keyword box; results render below the Portfolio panel
  setTimeout(()=>$('toolbar').scrollIntoView({behavior:'smooth',block:'start'}),600);
 }
-$('imgGo').onclick=runImageSearch;
 $('imgKw').addEventListener('keydown',e=>{if(e.key==='Enter'){e.preventDefault();runImageSearch()}});
 function saveTracked(id,patch){
  const prev=trackedList().find(x=>x.id===id)||{};
@@ -1751,6 +1889,7 @@ function updateProfileHead(id){
   :{});  // 0 results: keep the chip (and any earlier totals) as saved on attempt
 }
 function showLoading(msg){
+ $('stats').style.display='none';
  $('toolbar').style.display='none';$('pager').style.display='none';
  $('count').innerHTML='';
  $('grid').innerHTML='<div class="loadmsg" role="status" aria-live="polite">'+
@@ -1774,8 +1913,10 @@ async function run(countUsage,keepPage,override){
   history.replaceState(null,'','/');  // drop stale ?contributor=/?asset=
  }
  if(!q&&!currentMode.contributor&&!currentMode.asset){
-  searched=false;page=1;emptyState();$('q').focus();return;
+  searched=false;page=1;emptyState();if(currentSection==='search')$('q').focus();return;
  }
+ // A contributor tracked from the Search box belongs in Portfolio.
+ if(currentMode.contributor&&currentSection!=='portfolio'){showSection('portfolio');renderTracked()}
  if(countUsage&&!currentMode.contributor&&!currentMode.asset)pushRecent(q);
  if(!keepPage)page=1;
  searched=true;
@@ -1818,7 +1959,9 @@ async function run(countUsage,keepPage,override){
  $('count').innerHTML=(lastTotal&&lastTotal>d.results.length
    ?'Total '+fmt(lastTotal)+' results · '+fmt(d.results.length)+' shown'
    :fmt(d.results.length)+' shown')+' · Page '+page+' in <b>'+secs+'s</b>';
- $('stats').style.display='grid';
+ // The 4 stat boxes belong to Search/Trending only — never Portfolio
+ // (tracked-profile and image-search results show without them).
+ $('stats').style.display=currentSection==='portfolio'?'none':'grid';
  const top=d.results.length?Math.max(...d.results.map(a=>+a.downloads||0)):0;
  const avg=d.results.length?Math.round(d.results.reduce((s,a)=>s+ +a.per_month,0)/d.results.length):0;
  $('sTotal').textContent=fmt(lastTotal&&lastTotal>d.results.length?lastTotal:d.results.length);
@@ -2044,21 +2187,32 @@ async function fetchMe(){
  renderAuth();return me;
 }
 function openAuth(mode){
- authMode=mode;$('authErr').textContent='';
- $('authTitle').textContent=mode==='signup'?'Create your account':'Welcome back';
- $('authSub').textContent=mode==='signup'?'Free account: 2 searches every day.':'Log in to your Stock Tracker account.';
- $('authSubmit').textContent=mode==='signup'?'Sign Up':'Login';
- $('authPass').autocomplete=mode==='signup'?'new-password':'current-password';
+ authMode=mode;$('authErr').textContent='';$('authErr').style.color='';
+ const T={signup:['Create your account','Free account: 2 searches every day.','Sign Up'],
+  login:['Welcome back','Log in to your Stock Tracker account.','Login'],
+  forgot:['Forgot password?','Enter your account email — we will send a 6-digit code.','Send code'],
+  reset:['Reset password','Enter the code from your email and choose a new password.','Set new password']}[mode];
+ $('authTitle').textContent=T[0];$('authSub').textContent=T[1];$('authSubmit').textContent=T[2];
+ $('authCodeWrap').style.display=mode==='reset'?'':'none';
+ $('authCode').required=mode==='reset';if(mode!=='reset')$('authCode').value='';
+ $('authPassWrap').style.display=mode==='forgot'?'none':'';
+ $('authPass').required=mode!=='forgot';$('authPass').value='';
+ $('authPassLabel').textContent=mode==='reset'?'New password':'Password';
+ $('authPass').autocomplete=(mode==='signup'||mode==='reset')?'new-password':'current-password';
  $('authPass').type='password';$('passEye').textContent='👁️';
  $('passEye').setAttribute('aria-label','Show password');$('passEye').title='Show password';
+ $('forgotRow').style.display=mode==='login'?'':'none';
+ $('googleWrap').style.display=((mode==='login'||mode==='signup')&&ST_GOOGLE_ID)?'grid':'none';
  $('authSwitch').innerHTML=mode==='signup'
-  ?'Already have an account? <button type="button" id="toLogin">Login</button>'
-  :'New here? <button type="button" id="toSignup">Sign Up free</button>';
+  ?'Already have an account? <button type="button">Login</button>'
+  :mode==='login'?'New here? <button type="button">Sign Up free</button>'
+  :'<button type="button">← Back to Login</button>';
  const sw=$('authSwitch').querySelector('button');
- if(sw)sw.onclick=()=>openAuth(mode==='signup'?'login':'signup');
+ if(sw)sw.onclick=()=>openAuth(mode==='signup'?'login':mode==='login'?'signup':'login');
  $('authOverlay').classList.add('show');
- setTimeout(()=>$('authEmail').focus(),50);
+ setTimeout(()=>$(mode==='reset'?'authCode':'authEmail').focus(),50);
 }
+$('forgotBtn').onclick=()=>openAuth('forgot');
 $('passEye').onclick=()=>{
  const p=$('authPass'),show=p.type==='password';
  p.type=show?'text':'password';
@@ -2070,12 +2224,31 @@ $('passEye').onclick=()=>{
 $('authX').onclick=()=>$('authOverlay').classList.remove('show');
 $('authOverlay').addEventListener('click',e=>{if(e.target.id==='authOverlay')e.target.classList.remove('show')});
 $('authForm').addEventListener('submit',async e=>{
- e.preventDefault();$('authErr').textContent='';
+ e.preventDefault();$('authErr').textContent='';$('authErr').style.color='';
  const btn=$('authSubmit');btn.disabled=true;
+ const email=$('authEmail').value.trim();
  try{
+  if(authMode==='forgot'){
+   const r=await fetch('/api/password/forgot',{method:'POST',
+    headers:{'Content-Type':'application/json'},body:JSON.stringify({email})});
+   const d=await r.json();
+   if(!r.ok){$('authErr').textContent=d.error||'Could not send the code. Try again.';return}
+   openAuth('reset');
+   $('authErr').style.color='#16a34a';$('authErr').textContent=d.message||'Code sent — check your email.';
+   return;
+  }
+  if(authMode==='reset'){
+   const r=await fetch('/api/password/reset',{method:'POST',
+    headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({email,code:$('authCode').value.trim(),password:$('authPass').value})});
+   const d=await r.json();
+   if(!r.ok){$('authErr').textContent=d.error||'Could not reset password. Try again.';return}
+   await afterAuth('Password changed');
+   return;
+  }
   const r=await fetch(authMode==='signup'?'/api/signup':'/api/login',{
    method:'POST',headers:{'Content-Type':'application/json'},
-   body:JSON.stringify({email:$('authEmail').value.trim(),password:$('authPass').value})});
+   body:JSON.stringify({email,password:$('authPass').value})});
   const d=await r.json();
   if(!r.ok){$('authErr').textContent=d.error||'Something went wrong. Try again.';return}
   await afterAuth(authMode==='signup'?'Account created':'Welcome back');
@@ -2327,6 +2500,7 @@ class H(BaseHTTPRequestHandler):
             self._json(200, {"ok": True, "source": "live" if APIFY_TOKEN else "sample",
                              "accounts": "supabase" if (SUPABASE_URL and SUPABASE_SERVICE_KEY) else "local",
                              "google_login": bool(GOOGLE_CLIENT_ID),
+                             "password_reset_email": _brevo_configured(),
                              "auth_secret": AUTH_SECRET_SOURCE,
                              "session_days": SESSION_DAYS})
         elif u.path == "/api/me":
@@ -2457,6 +2631,14 @@ class H(BaseHTTPRequestHandler):
             return self._auth(u.path, body)
         if u.path == "/api/auth/google":
             return self._auth_google(body)
+        if u.path == "/api/password/forgot":
+            status, payload = request_password_reset(body.get("email"))
+            return self._json(status, payload)
+        if u.path == "/api/password/reset":
+            status, payload, user = reset_password_with_otp(
+                body.get("email"), body.get("code"), body.get("password"))
+            headers = [self._session_cookie(user["email"])] if user else []
+            return self._json(status, payload, headers)
         if u.path == "/api/owner/update":
             return self._owner_update(body)
         if u.path == "/api/plan/select":
