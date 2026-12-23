@@ -14,7 +14,20 @@ APIFY_TOKEN = os.environ.get("APIFY_TOKEN", "").strip()
 APIFY_ACTOR_ID = os.environ.get("APIFY_ACTOR_ID", "cliqtomedia~adobe-stock-scraper").strip()
 SUPABASE_URL = os.environ.get("SUPABASE_URL", "").strip().rstrip("/")
 SUPABASE_SERVICE_KEY = os.environ.get("SUPABASE_SERVICE_KEY", "").strip()
-AUTH_SECRET = os.environ.get("AUTH_SECRET", "dev-only-change-me").encode()
+_AUTH_SECRET_ENV = os.environ.get("AUTH_SECRET", "").strip()
+if _AUTH_SECRET_ENV:
+    AUTH_SECRET = _AUTH_SECRET_ENV.encode(); AUTH_SECRET_SOURCE = "env"
+elif APIFY_TOKEN or SUPABASE_SERVICE_KEY:
+    # Deterministic fallback from a server-only env secret that survives
+    # redeploys, so sessions are not invalidated every deploy. WARNING:
+    # set a long random AUTH_SECRET in Render for real stability — if the
+    # Apify/Supabase secret rotates, everyone is logged out once.
+    AUTH_SECRET = hashlib.sha256(
+        ("stock-tracker-session:" + (APIFY_TOKEN or SUPABASE_SERVICE_KEY)).encode()
+    ).digest(); AUTH_SECRET_SOURCE = "derived"
+else:
+    AUTH_SECRET = b"dev-only-change-me"; AUTH_SECRET_SOURCE = "dev"
+SESSION_DAYS = 180  # remember login ~6 months, refreshed on /api/me
 OWNER_EMAIL = os.environ.get("OWNER_EMAIL", "mdsalium82@gmail.com").strip().lower()
 UPI_ID = os.environ.get("UPI_ID", "").strip()
 PAYPAL_EMAIL = os.environ.get("PAYPAL_EMAIL", "mdsalium82@gmail.com").strip()
@@ -604,7 +617,7 @@ def _split_total(items):
     return total, assets
 
 def apify_search(q, typ, sort="relevance", ai="all", needed=PER_PAGE,
-                 contributor="", asset=""):
+                 contributor="", asset="", ttl=None):
     """Live route (only when APIFY_TOKEN is set). Verified actor:
     cliqtomedia~adobe-stock-scraper (APIFY_ACTOR_ID env overrides).
     Successful results cached 24h to save Apify cost; a larger cached
@@ -652,7 +665,7 @@ def apify_search(q, typ, sort="relevance", ai="all", needed=PER_PAGE,
     result = _filter_sort(out, "", "all" if asset else typ, sort, ai)[:1 if asset else needed]
     if result:  # cache only non-empty, so a 0-result miss retries live
         with _lock:
-            _APIFY_CACHE[key] = (time.time() + _APIFY_CACHE_TTL,
+            _APIFY_CACHE[key] = (time.time() + (ttl or _APIFY_CACHE_TTL),
                                  [dict(x) for x in result], total)
     return result, total
 
@@ -660,81 +673,10 @@ def _paginate(results, page):
     start = (page - 1) * PER_PAGE
     return results[start:start + PER_PAGE], (len(results) == page * PER_PAGE and page < MAX_PAGE)
 
-# Empty-search feed topics: mixed photo/illustration/vector subjects, so
-# the home feed is not icons repeating (old q="icon" feed).
-FEED_QUERIES = ["business people", "nature background", "abstract background",
-                "food", "travel city", "technology", "wedding flowers",
-                "animals illustration"]
-
-def _interleave(lists, needed):
-    """Round-robin several result lists, deduped by asset identity."""
-    out, seen = [], set()
-    lists = [x for x in lists if x]
-    for i in range(max((len(x) for x in lists), default=0)):
-        for src in lists:
-            if i >= len(src):
-                continue
-            x = src[i]
-            k = x.get("asset_id") or x.get("url") or (x.get("title"), x.get("contributor"))
-            if k in seen:
-                continue
-            seen.add(k); out.append(x)
-            if len(out) >= needed:
-                return out
-    return out
-
-def _merge_feed(a, b, needed):
-    """Interleave most-downloaded + newest, deduped, like Adobe's
-    no-keyword relevant feed (recent assets people are downloading)."""
-    return _interleave([a, b], needed)
-
-def _feed_live(typ, sort, ai, needed):
-    """One Apify run per sort carrying all FEED_QUERIES (per-query cap in
-    payload, 24h cache in apify_search), then round-robin by the query
-    each asset came from so topics/types stay mixed, not grouped."""
-    per = -(-needed // len(FEED_QUERIES)) + 3  # buffer for dedupe
-    results, total = apify_search(FEED_QUERIES, typ, sort, ai,
-                                  needed=per * len(FEED_QUERIES))
-    groups = {}
-    for x in results:
-        groups.setdefault((x.get("search_query") or "").strip().lower(), []).append(x)
-    if len(groups) > 1:  # actor tagged queries: mix topics evenly
-        ordered = [groups.get(q, []) for q in FEED_QUERIES]
-        ordered += [v for k, v in groups.items() if k not in FEED_QUERIES]
-        return _interleave(ordered, needed), total
-    return results[:needed], total  # untagged: actor order, already capped per query
-
-def _feed_sample(typ, sort, ai, needed):
-    return _interleave([sample_search(q, typ, sort, ai) for q in FEED_QUERIES],
-                       needed)
-
 def search(q, typ, sort="relevance", ai="all", page=1, contributor="", asset=""):
-    # Empty keyword (Adobe-style): relevant recent downloads feed.
-    feed = not (q or "").strip() and not contributor and not asset
-    if feed and sort in ("", "relevance"):
-        needed = page * PER_PAGE
-        if APIFY_TOKEN:
-            try:
-                hot, t1 = _feed_live(typ, "most_downloaded", ai, needed)
-                new, t2 = _feed_live(typ, "newest", ai, needed)
-                return _merge_feed(hot, new, needed), "live", None, max(t1, t2)
-            except Exception as e:  # fall back, but say so — never fake live
-                return (_merge_feed(_feed_sample(typ, "most_downloaded", ai, needed),
-                                    _feed_sample(typ, "newest", ai, needed), needed),
-                        "sample", f"Live data error: {e}", 0)
-        return (_merge_feed(_feed_sample(typ, "most_downloaded", ai, needed),
-                            _feed_sample(typ, "newest", ai, needed), needed),
-                "sample", None, 0)
-    if feed:  # explicit sort chosen: mixed topics, that single sort
-        needed = page * PER_PAGE
-        if APIFY_TOKEN:
-            try:
-                results, total = _feed_live(typ, sort, ai, needed)
-                return results, "live", None, total
-            except Exception as e:
-                return (_feed_sample(typ, sort, ai, needed),
-                        "sample", f"Live data error: {e}", 0)
-        return _feed_sample(typ, sort, ai, needed), "sample", None, 0
+    # Empty keyword: no feed, no Apify fetch — caller shows a prompt.
+    if not (q or "").strip() and not contributor and not asset:
+        return [], ("live" if APIFY_TOKEN else "sample"), None, 0
     def fallback():
         if asset:
             return sample_asset(asset)
@@ -802,7 +744,6 @@ body.dark .radios button.on{background:var(--orange)}
  border:4px solid var(--line);border-top-color:#ff5a00;border-radius:50%;animation:spin .7s linear infinite}
 .loadmsg .spin{display:block;margin:0 auto 14px}
 @keyframes spin{100%{transform:rotate(360deg)}}
-.feedlabel{display:none;margin:18px 0 2px;font-size:21px;font-weight:800}.feedlabel small{display:block;font-size:13.5px;font-weight:600;color:var(--mut);margin-top:2px}
 .tabs{display:flex;gap:9px;flex-wrap:wrap;margin:20px 0 4px;align-items:center}
 .tab{background:var(--card);border:1px solid var(--line);padding:10px 19px;border-radius:12px;font-size:15px;cursor:pointer;font-weight:600;color:var(--ink)}
 .tab.on{background:var(--orange);border-color:var(--orange);color:#fff}
@@ -1149,7 +1090,6 @@ body.guest .lnav{display:flex}
   <button class="tab" data-t="video">▶ Video</button>
   <span class="count" id="count"></span>
  </div>
- <div class="feedlabel" id="feedLabel">⬇ Recent downloads<small>Relevant assets people are downloading now — search a keyword to narrow down.</small></div>
  <section class="stats" id="stats" style="display:none">
   <div class="stat"><small>Total results</small><div class="n" id="sTotal">—</div></div>
   <div class="stat"><small>Top downloads</small><div class="n" id="sTop">—</div></div>
@@ -1303,7 +1243,7 @@ const TRENDING=[['💼','business icon'],['🤖','ai technology'],['💍','weddi
 const $=id=>document.getElementById(id);
 const fmt=n=>Number(n||0).toLocaleString('en-US');
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-let type='all', ai='all', searched=false, lastResults=[], page=1, hasNext=false, lastTotal=0, lastFeed=false;
+let type='all', ai='all', searched=false, lastResults=[], page=1, hasNext=false, lastTotal=0;
 const store={
  get(k,d){try{return JSON.parse(localStorage.getItem('st_'+k))??d}catch(e){return d}},
  set(k,v){try{localStorage.setItem('st_'+k,JSON.stringify(v))}catch(e){}}
@@ -1495,7 +1435,7 @@ function perfScore(a){return a.downloads>0?Math.max(1,Math.min(100,Math.round((+
 function perfClass(score){return score>=90?' perf-top':score>=70?' perf-high':score>=35?' perf-mid':''}
 function updateToolbar(){
  const n=lastResults.length;
- const pre=lastFeed?'Recent downloads · ':'';
+ const pre='';
  if(lastTotal&&lastTotal>n){$('tbCount').textContent=fmt(lastTotal);
   $('tbLabel').textContent=pre+'Results ('+fmt(n)+' shown · Page '+page+')';}
  else{$('tbCount').textContent=fmt(n);
@@ -1538,9 +1478,9 @@ $('grid').addEventListener('change',e=>{
  updateToolbar();
 });
 function emptyState(){
- $('stats').style.display='none';$('count').textContent='';$('toolbar').style.display='none';selected.clear();
- $('grid').innerHTML='<div class="empty"><h3>What niche will you check today?</h3>'+
-  '<p>Popular Searches:</p><div class="chips" style="justify-content:center;margin-top:14px">'+
+ $('stats').style.display='none';$('count').textContent='';$('toolbar').style.display='none';$('pager').style.display='none';selected.clear();lastResults=[];lastTotal=0;hasNext=false;
+ $('grid').innerHTML='<div class="empty"><h3>Write a keyword to search</h3>'+
+  '<p>Type a keyword above and press Search. Popular Searches:</p><div class="chips" style="justify-content:center;margin-top:14px">'+
   POPULAR.map(p=>'<button type="button" class="chip pop" data-q="'+p+'">'+p+'</button>').join('')+
   '</div></div>';
 }
@@ -1829,8 +1769,9 @@ async function run(countUsage,keepPage,override){
  }else if(location.search){
   history.replaceState(null,'','/');  // drop stale ?contributor=/?asset=
  }
- const isFeed=!q&&!currentMode.contributor&&!currentMode.asset;
- if(isFeed)countUsage=false;  // empty search / home feed: no quota, no error
+ if(!q&&!currentMode.contributor&&!currentMode.asset){
+  searched=false;page=1;emptyState();$('q').focus();return;
+ }
  if(countUsage&&!currentMode.contributor&&!currentMode.asset)pushRecent(q);
  if(!keepPage)page=1;
  searched=true;
@@ -1840,9 +1781,7 @@ async function run(countUsage,keepPage,override){
   count:countUsage?'1':'0',page:page});
  if(currentMode.contributor)params.set('contributor',currentMode.contributor);
  if(currentMode.asset)params.set('asset',currentMode.asset);
- document.body.classList.remove('homefeed');if(isFeed)$('feedLabel').style.display='block';
- showLoading(isFeed?'Loading recent downloads…'
-  :currentMode.contributor?'Loading portfolio…'
+ showLoading(currentMode.contributor?'Loading portfolio…'
   :currentMode.asset?'Loading asset…':'Loading results…');
  let r,d;
  try{r=await fetch('/api/search?'+params.toString());d=await r.json()}
@@ -1861,7 +1800,6 @@ async function run(countUsage,keepPage,override){
  if(d.usage&&me){if(me.user){me.user.searches_used_today=d.usage.used;me.user.search_limit=d.usage.limit}
   else{me.guest.used=d.usage.used;me.guest.limit=d.usage.limit}}
  lastResults=d.results;page=d.page||page;hasNext=!!d.has_next;lastTotal=+d.total||0;
- lastFeed=!!d.feed;document.body.classList.remove('homefeed');$('feedLabel').style.display=lastFeed?'block':'none';
  selected.clear();
  $('toolbar').style.display=d.results.length?'flex':'none';
  $('tbSort').value=$('sort').value;$('tbType').value=type;
@@ -1873,7 +1811,7 @@ async function run(countUsage,keepPage,override){
  const b=$('badge');
  if(d.source==='live'){b.style.display='none';}
  else{b.style.display='inline-block';b.textContent='Sample data — live data coming soon'+(d.error?' ('+d.error+')':'');b.classList.remove('live');}
- $('count').innerHTML=(lastFeed?'⬇ <b>Recent downloads</b> · ':'')+(lastTotal&&lastTotal>d.results.length
+ $('count').innerHTML=(lastTotal&&lastTotal>d.results.length
    ?'Total '+fmt(lastTotal)+' results · '+fmt(d.results.length)+' shown'
    :fmt(d.results.length)+' shown')+' · Page '+page+' in <b>'+secs+'s</b>';
  $('stats').style.display='grid';
@@ -2135,7 +2073,7 @@ async function afterAuth(title){
  await fetchMe();
  if(pendingPlanAfterAuth){const p=pendingPlanAfterAuth;pendingPlanAfterAuth=null;
   selectPlan(p);startCheckout(p);return}
- if(!searched)run(false);
+ if(!searched)emptyState();
  openModal('✅',title,'You are on the '+(me.user?me.user.plan:'free')+' plan.','',
   'Start searching',()=>window.scrollTo({top:0,behavior:'smooth'}));
 }
@@ -2173,7 +2111,7 @@ let googleTries=0;
 const googleTimer=setInterval(()=>{initGoogle();
  if(googleReady||++googleTries>40||!ST_GOOGLE_ID)clearInterval(googleTimer)},250);
 // Logo = refresh home: logged in, clear keyword/filters/results and
-// show the Search home with the Recent downloads feed again.
+// show the empty Search home (write-a-keyword prompt, no feed).
 // Logged out, keep the normal href="/" landing refresh.
 $('logoLink').addEventListener('click',e=>{
  if(!me||!me.user)return;
@@ -2185,14 +2123,14 @@ $('logoLink').addEventListener('click',e=>{
  document.querySelectorAll('.tab').forEach(x=>x.classList.toggle('on',x.dataset.t==='all'));
  ai='all';
  document.querySelectorAll('#aiRadios button').forEach(x=>x.classList.toggle('on',x.dataset.ai==='all'));
- currentMode={};page=1;hasNext=false;lastTotal=0;lastFeed=false;lastResults=[];
+ currentMode={};page=1;hasNext=false;lastTotal=0;lastResults=[];searched=false;
  selected.clear();trendingLoaded=false;
  $('profileHead').classList.remove('show');$('profileHead').innerHTML='';
  $('savedPanel').classList.remove('show');
  $('lightbox').classList.remove('show');closeModal();
  history.replaceState(null,'','/');
  showSection('search');
- run(false);  // empty q = Recent downloads feed, no quota
+ emptyState();
 });
 document.querySelectorAll('[data-lact]').forEach(b=>b.onclick=()=>{
  if(b.dataset.lact==='signup')openAuth('signup');
@@ -2207,8 +2145,7 @@ renderRecent();renderSaved();emptyState();renderTracked();
  await fetchMe();
  if(cid){showSection('portfolio');runProfile(cid,true)}
  else if(aid){$('q').value=aid;run(true,false,{asset:aid})}
- else if(me&&me.user)run(false);  // logged in: Recent downloads feed
- // logged out: landing page only, no feed fetch
+ else emptyState();  // home/login: empty search only, no auto fetch
 })();
 </script></body></html>"""
 
@@ -2332,18 +2269,29 @@ class H(BaseHTTPRequestHandler):
         return ""
 
     def _session_cookie(self, email):
-        token = make_token({"email": email, "exp": time.time() + 30 * 86400})
+        token = make_token({"email": email, "exp": time.time() + SESSION_DAYS * 86400})
+        secure = "; Secure" if (self.headers.get("X-Forwarded-Proto", "").lower() == "https"
+                                 or self.headers.get("Host", "").endswith("onrender.com")) else ""
         return ("Set-Cookie", f"st_session={token}; HttpOnly; Path=/; "
-                              f"Max-Age={30 * 86400}; SameSite=Lax")
+                              f"Max-Age={SESSION_DAYS * 86400}; SameSite=Lax{secure}")
 
     def current_user(self):
         data = read_token(self._cookie("st_session"))
         if not data or not data.get("email"):
             return None
         try:
-            return user_get(data["email"])
+            user = user_get(data["email"])
         except Exception:
-            return None
+            user = None
+        if user:
+            return user
+        if str(data["email"]).strip().lower() == OWNER_EMAIL:
+            # Local users.json is wiped on Render redeploy; a valid signed
+            # owner token still proves the login, so owner stays logged in.
+            # (Other users need Supabase for durable accounts/plans.)
+            return {"email": OWNER_EMAIL, "plan": "pro", "name": "MD SALIM",
+                    "searches_date": _today(), "searches_count": 0}
+        return None
 
     def guest_usage(self):
         data = read_token(self._cookie("st_guest")) or {}
@@ -2364,12 +2312,15 @@ class H(BaseHTTPRequestHandler):
         elif u.path == "/health":
             self._json(200, {"ok": True, "source": "live" if APIFY_TOKEN else "sample",
                              "accounts": "supabase" if (SUPABASE_URL and SUPABASE_SERVICE_KEY) else "local",
-                             "google_login": bool(GOOGLE_CLIENT_ID)})
+                             "google_login": bool(GOOGLE_CLIENT_ID),
+                             "auth_secret": AUTH_SECRET_SOURCE,
+                             "session_days": SESSION_DAYS})
         elif u.path == "/api/me":
             user = self.current_user()
+            headers = [self._session_cookie(user["email"])] if user else []
             self._json(200, {"user": public_user(user),
                              "guest": {"used": self.guest_usage(), "limit": PLAN_LIMITS["guest"]},
-                             "live": bool(APIFY_TOKEN)})
+                             "live": bool(APIFY_TOKEN)}, headers)
         elif u.path == "/api/owner/users":
             self._owner_users()
         elif u.path == "/api/search":
@@ -2432,9 +2383,8 @@ class H(BaseHTTPRequestHandler):
         asset = extract_asset_id(qs.get("asset", [""])[0])
         if asset:
             contributor = ""  # asset lookup wins over a stale contributor param
-        feed = not qs.get("q", [""])[0].strip() and not contributor and not asset
-        if feed:
-            count = False  # home/empty-search feed never uses daily quota
+        if not qs.get("q", [""])[0].strip() and not contributor and not asset:
+            count = False  # empty search: nothing fetched, no quota
         user = self.current_user()
         headers = []
         if user and is_disabled(user):
@@ -2480,8 +2430,7 @@ class H(BaseHTTPRequestHandler):
                          "contributor": contributor, "asset": asset,
                          "page": page, "per_page": PER_PAGE, "has_next": has_next,
                          "total": total or None,
-                         "feed": "recent_downloads" if feed else None,
-                         "feed_label": "Recent downloads" if feed else None,
+                         "feed": None,
                          "usage": {"used": used, "limit": limit, "plan": plan}}, headers)
 
     def do_POST(self):
