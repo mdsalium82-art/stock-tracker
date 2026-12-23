@@ -508,6 +508,7 @@ def _normalize_item(it):
         thumbnail=str(thumb) if str(thumb).startswith("http") else "",
         thumbnailUrl=str(thumb) if str(thumb).startswith("http") else "",
         previewUrl=preview,
+        search_query=str(_first(it, ["searchQuery", "search_query", "query"], "") or ""),
         views=_num(_first(it, ["viewCount", "views", "view_count"], 0)),
         similar=_num(_first(it, ["similarAssets", "similarCount",
                                    "similar_assets"], 0)))
@@ -537,8 +538,11 @@ def _apify_payload(q, typ, sort="relevance", needed=PER_PAGE,
         if typ and typ != "all" and typ in _TYPE_MAP:
             payload["assetTypes"] = [_TYPE_MAP[typ]]
         return payload
-    payload = {"searchQueries": [q or "id card icon"],
-               "maxItems": needed, "maxItemsPerSearch": needed,
+    queries = list(q) if isinstance(q, (list, tuple)) else [q or "id card icon"]
+    payload = {"searchQueries": queries,
+               "maxItems": needed,
+               # cap each query so a mixed feed is not all first-query
+               "maxItemsPerSearch": -(-needed // max(len(queries), 1)),
                "keywordReport": True}  # ask actor for total result count
     if sort in _SORT_MAP:  # relevance: omit sortBy (actor default)
         payload["sortBy"] = _SORT_MAP[sort]
@@ -605,7 +609,8 @@ def apify_search(q, typ, sort="relevance", ai="all", needed=PER_PAGE,
     cliqtomedia~adobe-stock-scraper (APIFY_ACTOR_ID env overrides).
     Successful results cached 24h to save Apify cost; a larger cached
     fetch is reused (truncated) for a smaller page request."""
-    base = ((q or "").strip().lower(), typ or "all", sort or "relevance", ai or "all",
+    q_key = ("|".join(q) if isinstance(q, (list, tuple)) else (q or "")).strip().lower()
+    base = (q_key, typ or "all", sort or "relevance", ai or "all",
             contributor or "", asset or "")
     key = base + (needed,)
     with _lock:
@@ -655,12 +660,18 @@ def _paginate(results, page):
     start = (page - 1) * PER_PAGE
     return results[start:start + PER_PAGE], (len(results) == page * PER_PAGE and page < MAX_PAGE)
 
-def _merge_feed(a, b, needed):
-    """Interleave most-downloaded + newest, deduped, like Adobe's
-    no-keyword relevant feed (recent assets people are downloading)."""
+# Empty-search feed topics: mixed photo/illustration/vector subjects, so
+# the home feed is not icons repeating (old q="icon" feed).
+FEED_QUERIES = ["business people", "nature background", "abstract background",
+                "food", "travel city", "technology", "wedding flowers",
+                "animals illustration"]
+
+def _interleave(lists, needed):
+    """Round-robin several result lists, deduped by asset identity."""
     out, seen = [], set()
-    for i in range(max(len(a), len(b))):
-        for src in (a, b):
+    lists = [x for x in lists if x]
+    for i in range(max((len(x) for x in lists), default=0)):
+        for src in lists:
             if i >= len(src):
                 continue
             x = src[i]
@@ -672,6 +683,31 @@ def _merge_feed(a, b, needed):
                 return out
     return out
 
+def _merge_feed(a, b, needed):
+    """Interleave most-downloaded + newest, deduped, like Adobe's
+    no-keyword relevant feed (recent assets people are downloading)."""
+    return _interleave([a, b], needed)
+
+def _feed_live(typ, sort, ai, needed):
+    """One Apify run per sort carrying all FEED_QUERIES (per-query cap in
+    payload, 24h cache in apify_search), then round-robin by the query
+    each asset came from so topics/types stay mixed, not grouped."""
+    per = -(-needed // len(FEED_QUERIES)) + 3  # buffer for dedupe
+    results, total = apify_search(FEED_QUERIES, typ, sort, ai,
+                                  needed=per * len(FEED_QUERIES))
+    groups = {}
+    for x in results:
+        groups.setdefault((x.get("search_query") or "").strip().lower(), []).append(x)
+    if len(groups) > 1:  # actor tagged queries: mix topics evenly
+        ordered = [groups.get(q, []) for q in FEED_QUERIES]
+        ordered += [v for k, v in groups.items() if k not in FEED_QUERIES]
+        return _interleave(ordered, needed), total
+    return results[:needed], total  # untagged: actor order, already capped per query
+
+def _feed_sample(typ, sort, ai, needed):
+    return _interleave([sample_search(q, typ, sort, ai) for q in FEED_QUERIES],
+                       needed)
+
 def search(q, typ, sort="relevance", ai="all", page=1, contributor="", asset=""):
     # Empty keyword (Adobe-style): relevant recent downloads feed.
     feed = not (q or "").strip() and not contributor and not asset
@@ -679,18 +715,26 @@ def search(q, typ, sort="relevance", ai="all", page=1, contributor="", asset="")
         needed = page * PER_PAGE
         if APIFY_TOKEN:
             try:
-                hot, t1 = apify_search("icon", typ, "most_downloaded", ai, needed=needed)
-                new, t2 = apify_search("icon", typ, "newest", ai, needed=needed)
+                hot, t1 = _feed_live(typ, "most_downloaded", ai, needed)
+                new, t2 = _feed_live(typ, "newest", ai, needed)
                 return _merge_feed(hot, new, needed), "live", None, max(t1, t2)
             except Exception as e:  # fall back, but say so — never fake live
-                return (_merge_feed(sample_search("icon", typ, "most_downloaded", ai),
-                                    sample_search("icon", typ, "newest", ai), needed),
+                return (_merge_feed(_feed_sample(typ, "most_downloaded", ai, needed),
+                                    _feed_sample(typ, "newest", ai, needed), needed),
                         "sample", f"Live data error: {e}", 0)
-        return (_merge_feed(sample_search("icon", typ, "most_downloaded", ai),
-                            sample_search("icon", typ, "newest", ai), needed),
+        return (_merge_feed(_feed_sample(typ, "most_downloaded", ai, needed),
+                            _feed_sample(typ, "newest", ai, needed), needed),
                 "sample", None, 0)
-    if feed:
-        q = "icon"  # explicit sort chosen: single-sort feed query
+    if feed:  # explicit sort chosen: mixed topics, that single sort
+        needed = page * PER_PAGE
+        if APIFY_TOKEN:
+            try:
+                results, total = _feed_live(typ, sort, ai, needed)
+                return results, "live", None, total
+            except Exception as e:
+                return (_feed_sample(typ, sort, ai, needed),
+                        "sample", f"Live data error: {e}", 0)
+        return _feed_sample(typ, sort, ai, needed), "sample", None, 0
     def fallback():
         if asset:
             return sample_asset(asset)
