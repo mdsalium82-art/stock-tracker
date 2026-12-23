@@ -913,7 +913,11 @@ body.dark .ostat{background:#16294d}body.dark .opending{background:#2a2410}
 .profilemenu .pitem:hover{background:var(--soft)}
 .authform{display:grid;gap:12px;text-align:left;margin-top:6px}
 .authform label{font-size:13px;font-weight:700;color:var(--mut)}
-.authform input{width:100%;background:var(--bg);color:var(--ink);border:1px solid var(--line);border-radius:12px;padding:14px;font-size:16px;margin-top:5px}
+.authform input{width:100%;background:var(--bg);color:var(--ink);border:1px solid var(--line);border-radius:12px;padding:14px;font-size:16px;margin-top:5px;box-sizing:border-box}
+.passwrap{position:relative;display:block}
+.passwrap input{padding-right:48px}
+.passeye{position:absolute;right:6px;top:50%;transform:translateY(-50%);margin-top:3px;background:none;border:0;cursor:pointer;font-size:19px;line-height:1;padding:8px;color:var(--mut)}
+.passeye:hover{color:var(--ink)}
 .autherr{color:#dc2626;font-size:14px;min-height:18px;text-align:left}
 .authswitch{font-size:14px;color:var(--mut);margin-top:4px}
 .authswitch button{background:none;border:0;color:var(--orange);font-weight:700;cursor:pointer;font-size:14px}
@@ -1200,7 +1204,7 @@ body.guest .lnav{display:flex}
  <p id="authSub">Free account: 2 searches every day.</p>
  <form class="authform" id="authForm">
   <label>Email<input id="authEmail" type="email" required autocomplete="email" placeholder="you@example.com"></label>
-  <label>Password<input id="authPass" type="password" required minlength="6" autocomplete="current-password" placeholder="At least 6 characters"></label>
+  <label>Password<span class="passwrap"><input id="authPass" type="password" required minlength="6" autocomplete="current-password" placeholder="At least 6 characters"><button class="passeye" id="passEye" type="button" aria-label="Show password" title="Show password">👁️</button></span></label>
   <div class="autherr" id="authErr"></div>
   <button class="go" id="authSubmit" type="submit">Sign Up</button>
   <div class="authswitch" id="authSwitch"></div>
@@ -2045,6 +2049,8 @@ function openAuth(mode){
  $('authSub').textContent=mode==='signup'?'Free account: 2 searches every day.':'Log in to your Stock Tracker account.';
  $('authSubmit').textContent=mode==='signup'?'Sign Up':'Login';
  $('authPass').autocomplete=mode==='signup'?'new-password':'current-password';
+ $('authPass').type='password';$('passEye').textContent='👁️';
+ $('passEye').setAttribute('aria-label','Show password');$('passEye').title='Show password';
  $('authSwitch').innerHTML=mode==='signup'
   ?'Already have an account? <button type="button" id="toLogin">Login</button>'
   :'New here? <button type="button" id="toSignup">Sign Up free</button>';
@@ -2053,6 +2059,14 @@ function openAuth(mode){
  $('authOverlay').classList.add('show');
  setTimeout(()=>$('authEmail').focus(),50);
 }
+$('passEye').onclick=()=>{
+ const p=$('authPass'),show=p.type==='password';
+ p.type=show?'text':'password';
+ $('passEye').textContent=show?'🙈':'👁️';
+ $('passEye').setAttribute('aria-label',show?'Hide password':'Show password');
+ $('passEye').title=show?'Hide password':'Show password';
+ p.focus();
+};
 $('authX').onclick=()=>$('authOverlay').classList.remove('show');
 $('authOverlay').addEventListener('click',e=>{if(e.target.id==='authOverlay')e.target.classList.remove('show')});
 $('authForm').addEventListener('submit',async e=>{
