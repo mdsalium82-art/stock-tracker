@@ -46,10 +46,11 @@ RESET_OTP_MAX_ATTEMPTS = 5 # wrong-code tries before the code is burned
 USERS_FILE = os.environ.get("USERS_FILE", os.path.join(
     os.path.dirname(os.path.abspath(__file__)), "users.json"))
 PLAN_LIMITS = {"guest": 2, "free": 2, "starter": 20, "pro": None}  # None = unlimited
-PLAN_PRICES = {  # monthly / annual
-    "starter": {"usd": 4, "inr": 350, "usd_annual": 40, "inr_annual": 3500},
-    "pro": {"usd": 8, "inr": 700, "usd_annual": 80, "inr_annual": 7000},
+PLAN_PRICES = {  # India UPI (INR) / foreign PayPal (USD), monthly / annual
+    "starter": {"usd": 4, "inr": 199, "usd_annual": 40, "inr_annual": 1999},
+    "pro": {"usd": 8, "inr": 399, "usd_annual": 80, "inr_annual": 3999},
 }
+SITE_URL = "https://stock-tracker-pqul.onrender.com"
 _lock = threading.Lock()
 
 def _today():
@@ -818,11 +819,24 @@ def search(q, typ, sort="relevance", ai="all", page=1, contributor="", asset="")
 
 PAGE = r"""<!DOCTYPE html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Stock Tracker — Adobe Stock Download Tracker</title>
-<meta name="description" content="Stock Tracker: search Adobe Stock niches by keyword and see download counts, downloads per month, contributor and upload date. Find winning niches before you design.">
+<title>Stock Tracker — Adobe Stock Download Tracker for Contributors</title>
+<meta name="description" content="Stock Tracker helps Adobe Stock contributors research keywords, download counts, downloads per month, trending niches and competitor portfolios. Free plan available; Starter ₹199/month and Pro ₹399/month in India.">
+<meta name="keywords" content="Adobe Stock download tracker, Adobe Stock analytics, stock contributor tools, Adobe Stock keyword research, download count checker, trending Adobe Stock niches, portfolio tracker">
+<meta name="robots" content="index,follow">
+<link rel="canonical" href="https://stock-tracker-pqul.onrender.com/">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="Stock Tracker">
+<meta property="og:url" content="https://stock-tracker-pqul.onrender.com/">
 <meta property="og:title" content="Stock Tracker — Adobe Stock Download Tracker">
+<meta property="og:description" content="See what actually sells on Adobe Stock: download counts, per-month performance, trending niches and competitor portfolios by keyword.">
+<meta property="og:locale" content="en_IN">
+<meta name="twitter:card" content="summary">
+<meta name="twitter:title" content="Stock Tracker — Adobe Stock Download Tracker">
+<meta name="twitter:description" content="Research Adobe Stock keywords, download counts, trending niches and competitor portfolios before you design.">
+<script type="application/ld+json">
+{"@context":"https://schema.org","@type":"WebApplication","name":"Stock Tracker","url":"https://stock-tracker-pqul.onrender.com/","applicationCategory":"BusinessApplication","operatingSystem":"Web","description":"Adobe Stock download tracker and keyword research tool for stock contributors.","offers":[{"@type":"Offer","name":"Free","price":"0","priceCurrency":"INR"},{"@type":"Offer","name":"Starter","price":"199","priceCurrency":"INR"},{"@type":"Offer","name":"Pro","price":"399","priceCurrency":"INR"}]}
+</script>
 <script src="https://accounts.google.com/gsi/client" async defer></script>
-<meta property="og:description" content="See what actually sells on Adobe Stock: downloads, per-month performance and competition by keyword.">
 <style>
 :root{--bg:#f4f6fb;--card:#fff;--ink:#0b1e3a;--mut:#43597a;--line:#dbe3f0;--navy:#071a3d;--orange:#ff5a00;--soft:#eef2f9}
 body.dark{--bg:#0a1428;--card:#111f3d;--ink:#eaf1ff;--mut:#a9bde0;--line:#263a63;--soft:#16294f}
@@ -1282,22 +1296,22 @@ body.guest .lnav{display:flex}
   <div id="savedList" style="margin-top:10px"></div>
  </section>
  <section class="pricing" id="pricing">
-  <h2>Simple pricing</h2>
+  <h2>Simple pricing</h2><p style="color:var(--mut);margin-top:8px">India prices in ₹ via UPI · Outside India: PayPal in USD</p>
   <div class="toggle" id="billToggle">
    <button type="button" class="on" data-bill="monthly">Monthly</button>
    <button type="button" data-bill="annual">Annual</button>
   </div>
   <div class="plans">
-   <div class="plan" data-plan-card="free"><span class="selmark">✓ Selected</span><h3>Free</h3><div class="price">$0</div><div class="per">forever</div>
+   <div class="plan" data-plan-card="free"><span class="selmark">✓ Selected</span><h3>Free</h3><div class="price">₹0</div><div class="per">forever</div>
     <ul><li>2 searches per day</li><li>Download counts</li><li>All content types</li></ul>
     <button data-plan="free">Start Free</button></div>
-   <div class="plan" data-plan-card="starter"><span class="selmark">✓ Selected</span><h3>Starter</h3><div class="price" data-m="$4" data-a="$40">$4</div>
-    <div class="per" data-m="per month" data-a="per year">per month</div>
+   <div class="plan" data-plan-card="starter"><span class="selmark">✓ Selected</span><h3>Starter</h3><div class="price" data-m="₹199" data-a="₹1,999">₹199</div>
+    <div class="per" data-m="per month in India · PayPal $4/month outside India" data-a="per year in India · PayPal $40/year outside India">per month in India · PayPal $4/month outside India</div>
     <ul><li>20 searches per day</li><li>Portfolio Tracker</li><li>Saved items</li></ul>
     <button data-plan="starter">Choose Starter</button></div>
    <div class="plan" data-plan-card="pro"><span class="selmark">✓ Selected</span><h3>Pro <span class="pro">POPULAR</span></h3>
-    <div class="price" data-m="$8" data-a="$80">$8</div>
-    <div class="per" data-m="per month" data-a="per year">per month</div>
+    <div class="price" data-m="₹399" data-a="₹3,999">₹399</div>
+    <div class="per" data-m="per month in India · PayPal $8/month outside India" data-a="per year in India · PayPal $80/year outside India">per month in India · PayPal $8/month outside India</div>
     <ul><li>Unlimited searches</li><li>Trending best-sellers</li><li>Search by Image</li><li>CSV export</li></ul>
     <button data-plan="pro">Choose Pro</button></div>
   </div>
@@ -1484,13 +1498,13 @@ async function openDashboard(){
   u?null:()=>openAuth('signup'));
 };
 let selectedPlan=null, billing='monthly', pendingPlanAfterAuth=null;
-const PLAN_LABEL={free:'Free — $0',starter:'Starter',pro:'Pro'};
+const PLAN_LABEL={free:'Free — ₹0',starter:'Starter',pro:'Pro'};
 function planPriceText(plan){
- if(plan==='free')return '$0';
- const m={starter:['$4 / month','₹350'],pro:['$8 / month','₹700']};
- const a={starter:['$40 / year','₹3,500'],pro:['$80 / year','₹7,000']};
+ if(plan==='free')return '₹0';
+ const m={starter:['₹199 / month','PayPal $4 / month outside India'],pro:['₹399 / month','PayPal $8 / month outside India']};
+ const a={starter:['₹1,999 / year','PayPal $40 / year outside India'],pro:['₹3,999 / year','PayPal $80 / year outside India']};
  const v=billing==='annual'?a[plan]:m[plan];
- return v[0]+' ('+v[1]+' UPI)';
+ return v[0]+' in India via UPI ('+v[1]+')';
 }
 function selectPlan(plan){
  selectedPlan=plan;
@@ -1538,11 +1552,11 @@ async function openCheckout(plan){
   '<img class="qr" alt="UPI QR code" src="https://api.qrserver.com/v1/create-qr-code/?size=360x360&data='+
    encodeURIComponent(c.upi_link)+'">':'';
  $('payBody').innerHTML=
-  '<div class="paybox"><h3>🇮🇳 UPI — ₹'+c.inr.toLocaleString('en-IN')+'</h3>'+
+  '<div class="paybox"><h3>🇮🇳 India — UPI ₹'+c.inr.toLocaleString('en-IN')+'</h3>'+
    (c.upi_id?upiQr+'<p>Scan with any UPI app, or pay to <b>'+esc(c.upi_id)+'</b></p>'
             :'<p>UPI payment details will be shared after you tap “I have paid” / contact support. Amount: <b>₹'+c.inr.toLocaleString('en-IN')+'</b></p>')+
   '</div>'+
-  '<div class="paybox"><h3>🌍 PayPal — $'+c.usd+'</h3>'+
+  '<div class="paybox"><h3>🌍 Outside India — PayPal $'+c.usd+'</h3>'+
    '<p>Pay securely with PayPal (card accepted).</p>'+
    '<a class="go" style="display:grid;place-items:center" href="'+esc(c.paypal_url)+'" target="_blank" rel="noopener">Pay $'+c.usd+' with PayPal</a></div>'+
   '<button class="ghost" id="paidBtn" type="button">I have paid</button>'+
@@ -2359,12 +2373,20 @@ renderRecent();renderSaved();emptyState();renderTracked();
 </script></body></html>"""
 
 def legal_page(title, sections):
+    slug = "privacy" if title == "Privacy Policy" else "terms"
     body = "".join(f"<h2>{h}</h2><p>{p}</p>" for h, p in sections)
     return f"""<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{title} — Stock Tracker</title>
 <meta name="description" content="{title} for Stock Tracker, the Adobe Stock download tracker for contributors.">
+<meta name="robots" content="index,follow">
+<link rel="canonical" href="https://stock-tracker-pqul.onrender.com/{slug}">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="Stock Tracker">
+<meta property="og:url" content="https://stock-tracker-pqul.onrender.com/{slug}">
+<meta property="og:title" content="{title} — Stock Tracker">
+<meta property="og:description" content="{title} for Stock Tracker, the Adobe Stock download tracker for contributors.">
 <style>
 *{{box-sizing:border-box;margin:0;padding:0}}
 body{{font-family:system-ui,-apple-system,'Segoe UI',Roboto,sans-serif;background:#f4f6fb;color:#0b1e3a;line-height:1.65}}
@@ -2418,9 +2440,11 @@ TERMS = legal_page("Terms of Service", [
      "delayed, and past downloads do not guarantee future sales. Always use your own "
      "judgement before investing time in a niche."),
     ("Plans",
-     "Free: 2 searches per day. Starter: 20 searches per day. Pro: unlimited searches "
-     "with extra features. Paid plans run for the period shown at checkout and activate "
-     "after payment confirmation."),
+     "Free (₹0): 2 searches per day. Starter: 20 searches per day — ₹199 per month or "
+     "₹1,999 per year in India via UPI (PayPal $4 per month or $40 per year outside India). "
+     "Pro: unlimited searches with extra features — ₹399 per month or ₹3,999 per year in "
+     "India via UPI (PayPal $8 per month or $80 per year outside India). Paid plans run "
+     "for the period shown at checkout and activate after payment confirmation."),
     ("Fair use",
      "Please do not abuse the service, try to bypass plan limits, scrape the site in "
      "bulk, or resell access to your account. We may suspend accounts that do."),
@@ -2542,7 +2566,18 @@ class H(BaseHTTPRequestHandler):
         elif u.path == "/terms":
             self._send(200, TERMS, "text/html; charset=utf-8")
         elif u.path == "/robots.txt":
-            self._send(200, "User-agent: *\nAllow: /\n", "text/plain")
+            self._send(200, "User-agent: *\nAllow: /\nDisallow: /api/\n"
+                            f"Sitemap: {SITE_URL}/sitemap.xml\n", "text/plain")
+        elif u.path == "/sitemap.xml":
+            urls = "".join(
+                f"<url><loc>{SITE_URL}{path}</loc><lastmod>2026-12-24</lastmod>"
+                f"<changefreq>{freq}</changefreq><priority>{prio}</priority></url>"
+                for path, freq, prio in [("/", "weekly", "1.0"),
+                                         ("/privacy", "monthly", "0.5"),
+                                         ("/terms", "monthly", "0.5")])
+            self._send(200, '<?xml version="1.0" encoding="UTF-8"?>\n'
+                            '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">'
+                            + urls + "</urlset>", "application/xml; charset=utf-8")
         else:
             self._send(404, "Not found", "text/plain")
 
