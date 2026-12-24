@@ -817,7 +817,7 @@ def search(q, typ, sort="relevance", ai="all", page=1, contributor="", asset="")
             return fallback(), "sample", f"Live data error: {e}", 0
     return fallback(), "sample", None, 0
 
-PAGE = r"""<!DOCTYPE html><html lang="en"><head><meta charset="utf-8">
+PAGE = r"""<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="google-site-verification" content="GSlgDGUsExImGIQWIYUXzdnd8xcknhQZ_AFgNcJmnHc">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Stock Tracker — Adobe Stock Download Tracker for Contributors</title>
 <meta name="description" content="Stock Tracker helps Adobe Stock contributors research keywords, download counts, downloads per month, trending niches and competitor portfolios. Free plan available; Starter ₹199/month and Pro ₹399/month in India.">
