@@ -51,6 +51,11 @@ PLAN_PRICES = {  # India UPI (INR) / foreign PayPal (USD), monthly / annual
     "pro": {"usd": 8, "inr": 399, "usd_annual": 80, "inr_annual": 3999},
 }
 SITE_URL = "https://stock-tracker-pqul.onrender.com"
+# Pricing/packages section + Pricing nav link + UPGRADE button are hidden
+# for now. Plan limits, prices and checkout code stay intact below.
+# To re-show: set env SHOW_PRICING=true (Render > Environment) and redeploy,
+# or change the default "false" here to "true".
+SHOW_PRICING = os.environ.get("SHOW_PRICING", "false").strip().lower() in ("1", "true", "yes")
 _lock = threading.Lock()
 
 def _today():
@@ -1147,7 +1152,7 @@ body.guest .lnav{display:flex}
 .statboxes{grid-template-columns:1fr 1.25fr}.dlbox .big,.perfbox .big{font-size:32px}
 .thumb{height:215px;min-height:215px}.stats{gap:10px}.stat{padding:14px}.stat .n{font-size:24px}
 .toolbar{gap:10px;padding:12px}.toolbar .rescount{border-right:0;padding-right:0}.toolbar .spacer{display:none}.toolbar .tbsel{flex:1}.toolbar select{flex:1;min-width:0}#selectAllBtn,#exportBtn{flex:1}}
-</style></head><body>
+__PRICING_CSS__</style></head><body>
 <header class="top"><div class="topin">
  <a class="logo" id="logoLink" href="/" title="Stock Tracker home"><span class="mark">📈</span>Stock Tracker</a>
  <nav class="lnav"><a class="on" href="#landing">Home</a><a href="#lfeatures">Features</a><a href="#pricing">Pricing</a><a href="#lfeatures">How It Works</a><a href="mailto:mdsalium82@gmail.com">Contact</a></nav>
@@ -2467,7 +2472,11 @@ def render_page():
         .replace("__LIVE__", "true" if live else "false")
         .replace("__UPI_ID__", re.sub(r"[^A-Za-z0-9@._-]", "", UPI_ID))
         .replace("__GOOGLE_CLIENT_ID__",
-                 re.sub(r"[^A-Za-z0-9._-]", "", GOOGLE_CLIENT_ID)))
+                 re.sub(r"[^A-Za-z0-9._-]", "", GOOGLE_CLIENT_ID))
+        .replace("__PRICING_CSS__", "" if SHOW_PRICING else
+                 "html body main>#pricing,html body.guest main>#pricing,"
+                 'html body .lnav a[href="#pricing"],html body #upgradeBtn'
+                 "{display:none!important}"))
 
 def _preview_allowed(url):
     """Only Adobe Stock watermarked-preview URLs may be proxied."""
