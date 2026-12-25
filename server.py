@@ -56,7 +56,16 @@ SITE_URL = "https://stock-tracker-pqul.onrender.com"
 # To re-show: set env SHOW_PRICING=true (Render > Environment) and redeploy,
 # or change the default "false" here to "true".
 SHOW_PRICING = os.environ.get("SHOW_PRICING", "false").strip().lower() in ("1", "true", "yes")
-_lock = threading.Lock()
+# Razorpay (India UPI/card/netbanking). Set all three in Render Environment;
+# never in code/GitHub. Without KEY_ID+KEY_SECRET checkout falls back to the
+# existing manual UPI QR + owner activation. Webhook URL to register in
+# Razorpay Dashboard: <site>/api/razorpay/webhook (events: payment.captured,
+# order.paid) with the same secret as RAZORPAY_WEBHOOK_SECRET.
+RAZORPAY_KEY_ID = os.environ.get("RAZORPAY_KEY_ID", "").strip()
+RAZORPAY_KEY_SECRET = os.environ.get("RAZORPAY_KEY_SECRET", "").strip()
+RAZORPAY_WEBHOOK_SECRET = os.environ.get("RAZORPAY_WEBHOOK_SECRET", "").strip()
+_lock = threading.RLock()  # RLock: activation nests user_get under the lock
+_rzp_processed = set()  # payment_ids already activated (this process)
 
 def _today():
     return datetime.now(timezone.utc).date().isoformat()
@@ -387,10 +396,193 @@ def checkout_info(plan, billing, email):
         upi_link = ("upi://pay?pa=" + urllib.parse.quote(UPI_ID)
                     + "&pn=" + urllib.parse.quote("Stock Tracker")
                     + f"&am={inr}&cu=INR&tn=" + urllib.parse.quote(label))
+    rzp = razorpay_configured()
     return {"plan": plan, "billing": billing, "usd": usd, "inr": inr,
             "paypal_url": paypal, "upi_id": UPI_ID, "upi_link": upi_link,
-            "message": "Plan activates after payment confirmation. "
-                       "After paying, your plan will be switched on once the payment is confirmed."}
+            "razorpay": rzp,
+            "message": ("Pay securely with Razorpay (UPI, card, netbanking) — "
+                        "your plan activates automatically after payment."
+                        if rzp else
+                        "Plan activates after payment confirmation. "
+                        "After paying, your plan will be switched on once the payment is confirmed.")}
+
+# ---- Razorpay ----
+def razorpay_configured():
+    return bool(RAZORPAY_KEY_ID and RAZORPAY_KEY_SECRET)
+
+def _rzp_api(method, path, payload=None):
+    """Call Razorpay REST API with server-side keys. Raises on failure;
+    key secret is never logged or returned."""
+    auth = base64.b64encode(
+        f"{RAZORPAY_KEY_ID}:{RAZORPAY_KEY_SECRET}".encode()).decode()
+    req = urllib.request.Request(
+        "https://api.razorpay.com/v1" + path,
+        data=json.dumps(payload).encode() if payload is not None else None,
+        method=method,
+        headers={"Authorization": "Basic " + auth,
+                 "Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=20) as r:
+        return json.loads(r.read().decode() or "{}")
+
+def _plan_target_expiry(user, plan, billing):
+    """Fixed expiry baked into the order notes, so verify + webhook +
+    retries all set the SAME expiry (idempotent, no double extension).
+    Renewing the same plan stacks on the current expiry."""
+    days = 365 if billing == "annual" else 30
+    base = datetime.now(timezone.utc)
+    if user and effective_plan(user) == plan and user.get("plan_expires"):
+        try:
+            cur = datetime.fromisoformat(
+                str(user["plan_expires"]).replace("Z", "+00:00"))
+            if cur > base:
+                base = cur
+        except Exception:
+            pass
+    return (base + timedelta(days=days)).isoformat()
+
+def razorpay_create_order(user, plan, billing):
+    """Return (status, payload) for POST /api/razorpay/order."""
+    if not razorpay_configured():
+        return 503, {"error": "Razorpay is not set up yet.", "fallback": True}
+    if plan not in PLAN_PRICES:
+        return 400, {"error": "Unknown plan."}
+    billing = "annual" if billing == "annual" else "monthly"
+    pr = PLAN_PRICES[plan]
+    inr = pr["inr_annual"] if billing == "annual" else pr["inr"]
+    expires = _plan_target_expiry(user, plan, billing)
+    receipt = f"st_{int(time.time())}_{secrets.token_hex(4)}"[:40]
+    notes = {"email": user["email"].lower(), "plan": plan,
+             "billing": billing, "expires": expires,
+             "amount_paise": str(inr * 100)}
+    try:
+        order = _rzp_api("POST", "/orders", {
+            "amount": inr * 100, "currency": "INR", "receipt": receipt,
+            "notes": notes})
+    except Exception as e:
+        return 502, {"error": f"Could not create payment order ({type(e).__name__}). "
+                              "Try again, or use UPI below.", "fallback": True}
+    if not order.get("id"):
+        return 502, {"error": "Payment order failed. Use UPI below.",
+                     "fallback": True}
+    return 200, {"ok": True, "key_id": RAZORPAY_KEY_ID,
+                 "order_id": order["id"], "amount": inr * 100,
+                 "currency": "INR", "plan": plan, "billing": billing,
+                 "name": "Stock Tracker",
+                 "description": f"{plan.title()} plan "
+                                f"({'1 year' if billing == 'annual' else '1 month'})",
+                 "prefill": {"email": user["email"]}}
+
+def _activate_paid(email, plan, expires_iso, payment_id):
+    """Activate only from verified signature/webhook data. Idempotent:
+    same payment_id or an expiry already >= target changes nothing."""
+    email = str(email or "").strip().lower()
+    if plan not in PLAN_PRICES or not email or not expires_iso:
+        return None
+    with _lock:
+        if payment_id and payment_id in _rzp_processed:
+            return user_get(email)
+    user = user_get(email)
+    if not user or is_disabled(user):
+        return None
+    cur_exp = str(user.get("plan_expires") or "")
+    if (user.get("plan") or "").lower() == plan and cur_exp >= expires_iso:
+        with _lock:
+            if payment_id:
+                _rzp_processed.add(payment_id)
+        return user
+    updated = user_update(email, {"plan": plan, "pending_plan": None,
+                                  "plan_expires": expires_iso,
+                                  "last_payment_id": payment_id or ""}) or user
+    with _lock:
+        if payment_id:
+            _rzp_processed.add(payment_id)
+    return updated
+
+def _notes_ok(notes, amount_paise=None):
+    """Validate order notes against our price table."""
+    try:
+        plan = str(notes.get("plan") or "").lower()
+        billing = "annual" if notes.get("billing") == "annual" else "monthly"
+        email = str(notes.get("email") or "").strip().lower()
+        expires = str(notes.get("expires") or "")
+        pr = PLAN_PRICES[plan]
+        want = (pr["inr_annual"] if billing == "annual" else pr["inr"]) * 100
+        if int(notes.get("amount_paise") or 0) != want:
+            return None
+        if amount_paise is not None and int(amount_paise) != want:
+            return None
+        datetime.fromisoformat(expires.replace("Z", "+00:00"))
+        if not re.match(r"^[^@\s]+@[^@\s]+\.[^@\s]+$", email):
+            return None
+        return email, plan, expires
+    except Exception:
+        return None
+
+def razorpay_verify_payment(user, order_id, payment_id, signature):
+    """Checkout handler callback: verify HMAC signature, then re-fetch the
+    order server-side and activate from its notes. Never trust the browser
+    for plan/amount."""
+    if not razorpay_configured():
+        return 503, {"error": "Razorpay is not set up yet.", "fallback": True}
+    order_id, payment_id = str(order_id or ""), str(payment_id or "")
+    signature = str(signature or "")
+    if not order_id or not payment_id or not signature:
+        return 400, {"error": "Missing payment details."}
+    want = hmac.new(RAZORPAY_KEY_SECRET.encode(),
+                    f"{order_id}|{payment_id}".encode(),
+                    hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(want, signature):
+        return 400, {"error": "Payment signature did not match. "
+                              "If money was deducted, contact support."}
+    try:
+        order = _rzp_api("GET", "/orders/" + urllib.parse.quote(order_id))
+    except Exception:
+        return 502, {"error": "Payment received but confirmation is pending. "
+                              "It will activate via webhook shortly."}
+    ok = _notes_ok(order.get("notes") or {}, order.get("amount"))
+    if not ok or order.get("currency") != "INR":
+        return 400, {"error": "Payment order did not match a plan."}
+    email, plan, expires = ok
+    if user and email != user["email"].lower():
+        return 403, {"error": "This payment belongs to another account."}
+    updated = _activate_paid(email, plan, expires, payment_id)
+    if not updated:
+        return 500, {"error": "Could not activate plan. Contact support."}
+    return 200, {"ok": True, "activated": True, "user": public_user(updated)}
+
+def razorpay_webhook(raw_body, signature):
+    """Verify webhook HMAC over the RAW body, then activate from order
+    notes. Returns (status, payload). Safe to receive twice."""
+    if not RAZORPAY_WEBHOOK_SECRET:
+        return 503, {"error": "Webhook not configured."}
+    want = hmac.new(RAZORPAY_WEBHOOK_SECRET.encode(), raw_body,
+                    hashlib.sha256).hexdigest()
+    if not signature or not hmac.compare_digest(want, str(signature)):
+        return 400, {"error": "Bad webhook signature."}
+    try:
+        event = json.loads(raw_body.decode("utf-8", "replace") or "{}")
+    except Exception:
+        return 400, {"error": "Bad webhook body."}
+    if event.get("event") not in ("payment.captured", "order.paid"):
+        return 200, {"ok": True, "ignored": event.get("event")}
+    payload = event.get("payload") or {}
+    payment = (payload.get("payment") or {}).get("entity") or {}
+    order = (payload.get("order") or {}).get("entity") or {}
+    notes = order.get("notes") or payment.get("notes") or {}
+    amount = order.get("amount", payment.get("amount"))
+    if not _notes_ok(notes, amount) and payment.get("order_id"):
+        try:  # payment.captured may carry no order notes; fetch the order
+            fetched = _rzp_api("GET", "/orders/"
+                               + urllib.parse.quote(str(payment["order_id"])))
+            notes, amount = fetched.get("notes") or {}, fetched.get("amount")
+        except Exception:
+            return 502, {"error": "Could not fetch order; Razorpay will retry."}
+    ok = _notes_ok(notes, amount)
+    if not ok:
+        return 200, {"ok": True, "ignored": "notes-mismatch"}
+    email, plan, expires = ok
+    _activate_paid(email, plan, expires, str(payment.get("id") or ""))
+    return 200, {"ok": True}
 
 # ---- Sample data (clearly labeled in UI; NOT live Adobe Stock data) ----
 # type: vector|photo|illustration|video|template|3d ; icon: svg/emoji key
@@ -1544,6 +1736,50 @@ async function startCheckout(plan){
  }
  openCheckout(plan);
 }
+function loadRazorpayScript(){
+ return new Promise((resolve,reject)=>{
+  if(window.Razorpay)return resolve();
+  const s=document.createElement('script');
+  s.src='https://checkout.razorpay.com/v1/checkout.js';
+  s.onload=resolve;s.onerror=()=>reject(new Error('load'));
+  document.head.appendChild(s);
+ });
+}
+async function payRazorpay(plan){
+ const msg=$('rzpMsg'),btn=$('rzpBtn');
+ btn.disabled=true;msg.textContent='Creating secure payment…';
+ try{
+  const r=await fetch('/api/razorpay/order',{method:'POST',
+   headers:{'Content-Type':'application/json'},
+   body:JSON.stringify({plan:plan,billing:billing})});
+  const d=await r.json();
+  if(!r.ok)throw new Error(d.error||'Could not start payment. Use UPI below.');
+  await loadRazorpayScript();
+  const rzp=new Razorpay({key:d.key_id,order_id:d.order_id,amount:d.amount,
+   currency:d.currency,name:d.name,description:d.description,
+   prefill:d.prefill,theme:{color:'#f97316'},
+   handler:async(resp)=>{
+    msg.textContent='Payment done — activating your plan…';
+    const vr=await fetch('/api/razorpay/verify',{method:'POST',
+     headers:{'Content-Type':'application/json'},body:JSON.stringify(resp)});
+    const vd=await vr.json();
+    if(vr.ok&&vd.activated){
+     await fetchMe();
+     $('payBody').innerHTML='<div class="paybox"><h3>✅ '+PLAN_LABEL[plan]+' plan active</h3>'+
+      '<p>Thank you! Your plan is now active.</p></div>';
+    }else{
+     msg.textContent=vd.error||'Confirmation pending — plan will activate shortly.';
+     btn.disabled=false;
+    }
+   },
+   modal:{ondismiss:()=>{btn.disabled=false;msg.textContent='Payment cancelled. You can try again or use UPI below.';}}});
+  rzp.on('payment.failed',resp=>{
+   btn.disabled=false;
+   msg.textContent=(resp.error&&resp.error.description)||'Payment failed. Try again or use UPI below.';
+  });
+  rzp.open();
+ }catch(e){btn.disabled=false;msg.textContent=e.message||'Payment could not start. Use UPI below.';}
+}
 async function openCheckout(plan){
  const r=await fetch('/api/plan/select',{method:'POST',
   headers:{'Content-Type':'application/json'},
@@ -1557,6 +1793,10 @@ async function openCheckout(plan){
   '<img class="qr" alt="UPI QR code" src="https://api.qrserver.com/v1/create-qr-code/?size=360x360&data='+
    encodeURIComponent(c.upi_link)+'">':'';
  $('payBody').innerHTML=
+  (c.razorpay?'<div class="paybox"><h3>🇮🇳 India — Razorpay ₹'+c.inr.toLocaleString('en-IN')+'</h3>'+
+   '<p>UPI, card or netbanking. Plan activates automatically after payment.</p>'+
+   '<button class="go" id="rzpBtn" type="button">Pay ₹'+c.inr.toLocaleString('en-IN')+' with Razorpay</button>'+
+   '<p id="rzpMsg" style="font-size:13px;color:var(--mut)"></p></div>':'')+
   '<div class="paybox"><h3>🇮🇳 India — UPI ₹'+c.inr.toLocaleString('en-IN')+'</h3>'+
    (c.upi_id?upiQr+'<p>Scan with any UPI app, or pay to <b>'+esc(c.upi_id)+'</b></p>'
             :'<p>UPI payment details will be shared after you tap “I have paid” / contact support. Amount: <b>₹'+c.inr.toLocaleString('en-IN')+'</b></p>')+
@@ -1565,8 +1805,9 @@ async function openCheckout(plan){
    '<p>Pay securely with PayPal (card accepted).</p>'+
    '<a class="go" style="display:grid;place-items:center" href="'+esc(c.paypal_url)+'" target="_blank" rel="noopener">Pay $'+c.usd+' with PayPal</a></div>'+
   '<button class="ghost" id="paidBtn" type="button">I have paid</button>'+
-  '<p style="font-size:13px;color:var(--mut);text-align:center">Plan activates after payment confirmation — it does not switch on automatically.</p>';
+  '<p style="font-size:13px;color:var(--mut);text-align:center">'+(c.razorpay?'Razorpay payment activates automatically. Manual UPI/PayPal activates after confirmation.':'Plan activates after payment confirmation — it does not switch on automatically.')+'</p>';
  $('payOverlay').classList.add('show');
+ if(c.razorpay&&$('rzpBtn'))$('rzpBtn').onclick=()=>payRazorpay(plan);
  $('paidBtn').onclick=async()=>{
   await fetchMe();
   $('payBody').innerHTML='<div class="paybox"><h3>⏳ Payment pending confirmation</h3>'+
@@ -2556,6 +2797,8 @@ class H(BaseHTTPRequestHandler):
                              "accounts": "supabase" if (SUPABASE_URL and SUPABASE_SERVICE_KEY) else "local",
                              "google_login": bool(GOOGLE_CLIENT_ID),
                              "password_reset_email": _brevo_configured(),
+                             "razorpay": razorpay_configured(),
+                             "razorpay_webhook": bool(RAZORPAY_WEBHOOK_SECRET),
                              "auth_secret": AUTH_SECRET_SOURCE,
                              "session_days": SESSION_DAYS})
         elif u.path == "/api/me":
@@ -2692,6 +2935,16 @@ class H(BaseHTTPRequestHandler):
         if u.path == "/api/logout":
             return self._json(200, {"ok": True},
                               [("Set-Cookie", "st_session=; HttpOnly; Path=/; Max-Age=0; SameSite=Lax")])
+        if u.path == "/api/razorpay/webhook":
+            # Signature is over the RAW body — read bytes, never re-serialise.
+            try:
+                n = int(self.headers.get("Content-Length") or 0)
+                raw = self.rfile.read(max(0, min(n, 1_000_000)))
+            except Exception:
+                raw = b""
+            status, payload = razorpay_webhook(
+                raw, self.headers.get("X-Razorpay-Signature"))
+            return self._json(status, payload)
         body = self._read_json()
         if u.path in ("/api/signup", "/api/login"):
             return self._auth(u.path, body)
@@ -2709,6 +2962,22 @@ class H(BaseHTTPRequestHandler):
             return self._owner_update(body)
         if u.path == "/api/plan/select":
             return self._plan_select(body)
+        if u.path in ("/api/razorpay/order", "/api/razorpay/verify"):
+            user = self.current_user()
+            if not user:
+                return self._json(401, {"error": "Please sign up or log in first."})
+            if is_disabled(user):
+                return self._json(403, {"error": "This account has been disabled. Contact support."})
+            if u.path == "/api/razorpay/order":
+                status, payload = razorpay_create_order(
+                    user, str(body.get("plan") or "").lower(),
+                    str(body.get("billing") or "monthly"))
+            else:
+                status, payload = razorpay_verify_payment(
+                    user, body.get("razorpay_order_id"),
+                    body.get("razorpay_payment_id"),
+                    body.get("razorpay_signature"))
+            return self._json(status, payload)
         self._send(404, "Not found", "text/plain")
 
     def _require_owner(self):
