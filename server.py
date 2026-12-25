@@ -1002,10 +1002,10 @@ def _normalize_item(it):
         similar=_num(_first(it, ["similarAssets", "similarCount",
                                    "similar_assets"], 0)))
 
-PER_PAGE = 100
-MAX_PAGE = 5
+PER_PAGE = 50  # 50/page halves Apify cost vs 100; Next fetches more
+MAX_PAGE = 10
 _APIFY_CACHE = {}  # (q, type, sort, ai, needed) -> (expires_at, results); live only
-_APIFY_CACHE_TTL = 24 * 3600
+_APIFY_CACHE_TTL = 7 * 24 * 3600  # 7 days: repeat searches cost no credit
 _SORT_MAP = {"most_downloaded": "downloads", "newest": "newest",
              "featured": "featured", "undiscovered": "undiscovered"}
 _TYPE_MAP = {"vector": "vector", "photo": "photo",
@@ -1096,7 +1096,7 @@ def apify_search(q, typ, sort="relevance", ai="all", needed=PER_PAGE,
                  contributor="", asset="", ttl=None):
     """Live route (only when APIFY_TOKEN is set). Verified actor:
     cliqtomedia~adobe-stock-scraper (APIFY_ACTOR_ID env overrides).
-    Successful results cached 24h to save Apify cost; a larger cached
+    Successful results cached 7 days to save Apify cost; a larger cached
     fetch is reused (truncated) for a smaller page request."""
     q_key = ("|".join(q) if isinstance(q, (list, tuple)) else (q or "")).strip().lower()
     base = (q_key, typ or "all", sort or "relevance", ai or "all",
