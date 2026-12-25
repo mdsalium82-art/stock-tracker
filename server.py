@@ -45,6 +45,8 @@ RESET_OTP_MAX_SENDS = 5    # codes per email per hour
 RESET_OTP_MAX_ATTEMPTS = 5 # wrong-code tries before the code is burned
 USERS_FILE = os.environ.get("USERS_FILE", os.path.join(
     os.path.dirname(os.path.abspath(__file__)), "users.json"))
+VISITORS_FILE = os.environ.get("VISITORS_FILE", os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "visitors.json"))
 PLAN_LIMITS = {"guest": 2, "free": 2, "starter": 20, "pro": None}  # None = unlimited
 PLAN_PRICES = {  # India UPI (INR) / foreign PayPal (USD), monthly / annual
     "starter": {"usd": 4, "inr": 199, "usd_annual": 40, "inr_annual": 1999},
@@ -152,7 +154,7 @@ def read_token(token):
         return None
 
 # ---- user store: Supabase REST if configured, else local JSON ----
-def _sb(method, path, body=None):
+def _sb(method, path, body=None, timeout=20, prefer=None):
     req = urllib.request.Request(
         SUPABASE_URL + "/rest/v1/" + path,
         data=json.dumps(body).encode() if body is not None else None,
@@ -160,8 +162,8 @@ def _sb(method, path, body=None):
         headers={"apikey": SUPABASE_SERVICE_KEY,
                  "Authorization": "Bearer " + SUPABASE_SERVICE_KEY,
                  "Content-Type": "application/json",
-                 "Prefer": "return=representation"})
-    with urllib.request.urlopen(req, timeout=20) as r:
+                 "Prefer": prefer or "return=representation"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
         raw = r.read().decode("utf-8", "replace")
         return json.loads(raw) if raw else []
 
@@ -267,6 +269,158 @@ def public_user(user):
             "search_limit": PLAN_LIMITS[plan],
             "disabled": is_disabled(user),
             "owner": user["email"].lower() == OWNER_EMAIL}
+
+# ---- visitor counter (homepage GET / only; owner visits excluded) ----
+# Durable store: Supabase table stock_visits(day, views, uniques) when the
+# Supabase env is set AND the table exists (SQL in README_Bangla.txt).
+# Otherwise counts live in memory + visitors.json, which Render's free
+# filesystem loses on redeploy/restart. Unique = first st_vid cookie seen
+# that day; only an HMAC hash of the cookie id is kept, never a raw IP.
+# The seen-set is memory/file only, so after a restart the same visitor
+# may count as unique once more that day (uniques are approximate).
+_visitors_lock = threading.RLock()
+_visitors_persist_lock = threading.Lock()
+_visitors = {"loaded": False, "store": "memory", "next_retry": 0.0,
+             "days": {}, "seen": {}, "dirty": set()}
+
+def _visitor_day():
+    # India time, so "today" matches the owner's day.
+    return datetime.now(timezone(timedelta(hours=5, minutes=30))).date().isoformat()
+
+def _visitors_save_file_locked():
+    try:
+        today = _visitor_day()
+        seen = {d: sorted(h) for d, h in _visitors["seen"].items()
+                if d >= (datetime.fromisoformat(today) - timedelta(days=1)).date().isoformat()}
+        tmp = VISITORS_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"days": _visitors["days"], "seen": seen}, f)
+        os.replace(tmp, VISITORS_FILE)
+    except Exception:
+        pass
+
+def _visitors_load_file_locked():
+    try:
+        with open(VISITORS_FILE, encoding="utf-8") as f:
+            data = json.load(f)
+        for day, row in (data.get("days") or {}).items():
+            if re.match(r"^\d{4}-\d{2}-\d{2}$", str(day)) and isinstance(row, dict):
+                _visitors["days"][day] = {
+                    "views": max(0, int(row.get("views") or 0)),
+                    "uniques": max(0, int(row.get("uniques") or 0))}
+                _visitors["dirty"].add(day)
+        for day, hashes in (data.get("seen") or {}).items():
+            if isinstance(hashes, list):
+                _visitors["seen"][day] = {str(h) for h in hashes}
+    except Exception:
+        pass
+
+def _visitors_ensure_loaded():
+    """Seed counters from file, then Supabase if available. Never raises.
+    Retries Supabase at most every 10 minutes while it is failing (e.g.
+    stock_visits table not created yet), so creating the table later is
+    picked up without a redeploy and counts merge by max, not double."""
+    with _visitors_lock:
+        if not _visitors["loaded"]:
+            _visitors_load_file_locked()
+            _visitors["loaded"] = True
+        if not (SUPABASE_URL and SUPABASE_SERVICE_KEY):
+            _visitors["store"] = "memory"
+            return
+        if _visitors["store"] == "supabase":
+            return
+        if time.time() < _visitors["next_retry"]:
+            return
+        try:
+            rows = _sb("GET", "stock_visits?select=day,views,uniques",
+                       timeout=3) or []
+        except Exception:
+            _visitors["store"] = "memory"
+            _visitors["next_retry"] = time.time() + 600
+            return
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            day = str(row.get("day") or "")[:10]
+            if not re.match(r"^\d{4}-\d{2}-\d{2}$", day):
+                continue
+            cur = _visitors["days"].setdefault(day, {"views": 0, "uniques": 0})
+            cur["views"] = max(cur["views"], int(row.get("views") or 0))
+            cur["uniques"] = max(cur["uniques"], int(row.get("uniques") or 0))
+        _visitors["store"] = "supabase"
+        _visitors["next_retry"] = 0.0
+        if _visitors["dirty"]:
+            _visitors_persist_async()
+
+def _visitors_persist_async():
+    def run():
+        with _visitors_persist_lock:
+            with _visitors_lock:
+                days = {d: dict(_visitors["days"][d])
+                        for d in _visitors["dirty"] if d in _visitors["days"]}
+                _visitors["dirty"].clear()
+            failed = []
+            for day, row in days.items():
+                try:
+                    _sb("POST", "stock_visits",
+                        {"day": day, "views": row["views"],
+                         "uniques": row["uniques"]},
+                        timeout=3,
+                        prefer="resolution=merge-duplicates,return=minimal")
+                except Exception:
+                    failed.append(day)
+            if failed:
+                with _visitors_lock:
+                    _visitors["dirty"].update(failed)
+                    _visitors["store"] = "memory"
+                    _visitors["next_retry"] = time.time() + 600
+    try:
+        threading.Thread(target=run, daemon=True).start()
+    except Exception:
+        pass
+
+def record_visit(visitor_id):
+    """Count one homepage visit. Raises only on unexpected bugs; the
+    homepage handler wraps this so counting can never break the page."""
+    _visitors_ensure_loaded()
+    day = _visitor_day()
+    vhash = hmac.new(AUTH_SECRET, ("visitor:" + str(visitor_id)).encode(),
+                     hashlib.sha256).hexdigest()
+    with _visitors_lock:
+        row = _visitors["days"].setdefault(day, {"views": 0, "uniques": 0})
+        row["views"] += 1
+        seen = _visitors["seen"].setdefault(day, set())
+        if vhash not in seen:
+            seen.add(vhash)
+            row["uniques"] += 1
+        # Bound memory: keep only today/yesterday seen-sets.
+        keep_from = (datetime.fromisoformat(day) - timedelta(days=1)).date().isoformat()
+        for old in [d for d in _visitors["seen"] if d < keep_from]:
+            del _visitors["seen"][old]
+        _visitors["dirty"].add(day)
+        store = _visitors["store"]
+        _visitors_save_file_locked()
+    if store == "supabase":
+        _visitors_persist_async()
+    return visitor_stats()
+
+def visitor_stats():
+    _visitors_ensure_loaded()
+    day = _visitor_day()
+    with _visitors_lock:
+        row = _visitors["days"].get(day) or {"views": 0, "uniques": 0}
+        return {"date": day, "views_today": row["views"],
+                "unique_today": row["uniques"],
+                "total_views": sum(r["views"] for r in _visitors["days"].values()),
+                "visitors_store": _visitors["store"]}
+
+def visitors_store():
+    try:
+        _visitors_ensure_loaded()
+    except Exception:
+        pass
+    with _visitors_lock:
+        return _visitors["store"]
 
 # ---- forgot password: email OTP (hashed at rest, one-time) ----
 _reset_otps = {}   # email -> {hash, exp, attempts}; code itself never stored
@@ -2369,8 +2523,14 @@ async function openOwner(){
  $('ownerOverlay').classList.add('show');
  $('ownerBody').textContent='Loading…';
  try{
-  const r=await fetch('/api/owner/users');const d=await r.json();
+  const [r,vr]=await Promise.all([fetch('/api/owner/users'),
+   fetch('/api/owner/visitors').catch(()=>null)]);
+  const d=await r.json();
   if(!r.ok)throw new Error(d.error||'Could not load users');
+  let vhtml='';
+  try{if(vr&&vr.ok){const vd=await vr.json();
+   vhtml='<div class="opending">👥 Visitors today: <b>'+fmt(vd.views_today)+
+    '</b> (unique '+fmt(vd.unique_today)+') · Total: <b>'+fmt(vd.total_views)+'</b></div>';}}catch(e){}
   const c=d.counts||{};
   const pending=(d.users||[]).filter(u=>u.pending_plan);
   $('ownerBody').innerHTML=
@@ -2380,7 +2540,7 @@ async function openOwner(){
    '<div class="ostat"><small>Starter</small><b>'+fmt(c.starter)+'</b></div>'+
    '<div class="ostat"><small>Pro</small><b>'+fmt(c.pro)+'</b></div>'+
    '<div class="ostat"><small>Pending payments</small><b>'+fmt(pending.length)+'</b></div>'+
-   '<div class="ostat"><small>Disabled</small><b>'+fmt(c.disabled)+'</b></div></div>'+
+   '<div class="ostat"><small>Disabled</small><b>'+fmt(c.disabled)+'</b></div></div>'+vhtml+
    (pending.length?'<div class="opending"><b>⏳ Pending payments:</b> '+
      pending.map(u=>esc(u.email)+' → <b style="text-transform:capitalize">'+esc(u.pending_plan)+'</b>').join(' · ')+
      '<br><small>Approve only after checking the bank/PayPal receipt.</small></div>':'')+
@@ -2751,12 +2911,34 @@ class H(BaseHTTPRequestHandler):
                     return v
         return ""
 
+    def _secure_suffix(self):
+        return "; Secure" if (self.headers.get("X-Forwarded-Proto", "").lower() == "https"
+                              or self.headers.get("Host", "").endswith("onrender.com")) else ""
+
     def _session_cookie(self, email):
         token = make_token({"email": email, "exp": time.time() + SESSION_DAYS * 86400})
-        secure = "; Secure" if (self.headers.get("X-Forwarded-Proto", "").lower() == "https"
-                                 or self.headers.get("Host", "").endswith("onrender.com")) else ""
         return ("Set-Cookie", f"st_session={token}; HttpOnly; Path=/; "
-                              f"Max-Age={SESSION_DAYS * 86400}; SameSite=Lax{secure}")
+                              f"Max-Age={SESSION_DAYS * 86400}; SameSite=Lax{self._secure_suffix()}")
+
+    def _count_homepage_visit(self):
+        """Count GET / unless the signed session is the owner's (checked
+        from the token only, no DB hit). Returns extra headers to send.
+        Any counter failure is swallowed: the page must always load."""
+        try:
+            data = read_token(self._cookie("st_session")) or {}
+            if str(data.get("email") or "").strip().lower() == OWNER_EMAIL:
+                return []
+            vid = self._cookie("st_vid")
+            headers = []
+            if not re.match(r"^[A-Za-z0-9_-]{16,64}$", vid or ""):
+                vid = secrets.token_urlsafe(18)
+                headers.append(("Set-Cookie",
+                                f"st_vid={vid}; HttpOnly; Path=/; "
+                                f"Max-Age={180 * 86400}; SameSite=Lax{self._secure_suffix()}"))
+            record_visit(vid)
+            return headers
+        except Exception:
+            return []
 
     def current_user(self):
         data = read_token(self._cookie("st_session"))
@@ -2791,7 +2973,8 @@ class H(BaseHTTPRequestHandler):
     def do_GET(self):
         u = urlparse(self.path); qs = parse_qs(u.query)
         if u.path == "/":
-            self._send(200, render_page(), "text/html; charset=utf-8")
+            self._send(200, render_page(), "text/html; charset=utf-8",
+                       self._count_homepage_visit())
         elif u.path == "/health":
             self._json(200, {"ok": True, "source": "live" if APIFY_TOKEN else "sample",
                              "accounts": "supabase" if (SUPABASE_URL and SUPABASE_SERVICE_KEY) else "local",
@@ -2800,6 +2983,7 @@ class H(BaseHTTPRequestHandler):
                              "razorpay": razorpay_configured(),
                              "razorpay_webhook": bool(RAZORPAY_WEBHOOK_SECRET),
                              "auth_secret": AUTH_SECRET_SOURCE,
+                             "visitors_store": visitors_store(),
                              "session_days": SESSION_DAYS})
         elif u.path == "/api/me":
             user = self.current_user()
@@ -2809,6 +2993,8 @@ class H(BaseHTTPRequestHandler):
                              "live": bool(APIFY_TOKEN)}, headers)
         elif u.path == "/api/owner/users":
             self._owner_users()
+        elif u.path == "/api/owner/visitors":
+            self._owner_visitors()
         elif u.path == "/api/search":
             self._search(qs)
         elif u.path == "/api/preview":
@@ -3013,6 +3199,14 @@ class H(BaseHTTPRequestHandler):
         self._json(200, {"ok": True, "total": len(users), "counts": counts,
                          "pending": [x for x in users if x["pending_plan"]],
                          "users": users})
+
+    def _owner_visitors(self):
+        if not self._require_owner():
+            return
+        try:
+            self._json(200, {"ok": True, **visitor_stats()})
+        except Exception as e:
+            self._json(500, {"error": f"Could not load visitors: {e}"})
 
     def _owner_update(self, body):
         if not self._require_owner():
