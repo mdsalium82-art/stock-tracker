@@ -12,6 +12,8 @@ from urllib.parse import urlparse, parse_qs
 PORT = int(os.environ.get("PORT", "8000"))
 APIFY_TOKEN = os.environ.get("APIFY_TOKEN", "").strip()
 APIFY_ACTOR_ID = os.environ.get("APIFY_ACTOR_ID", "cliqtomedia~adobe-stock-scraper").strip()
+RAPIDAPI_KEY = os.environ.get("RAPIDAPI_KEY", "").strip()
+RAPIDAPI_HOST = "best-adobe-stock-scraper-free-1000-calls.p.rapidapi.com"
 SUPABASE_URL = os.environ.get("SUPABASE_URL", "").strip().rstrip("/")
 SUPABASE_SERVICE_KEY = os.environ.get("SUPABASE_SERVICE_KEY", "").strip()
 _AUTH_SECRET_ENV = os.environ.get("AUTH_SECRET", "").strip()
@@ -945,7 +947,7 @@ def _normalize_item(it):
         return str(u).split("?")[0].split("#")[0].lower().endswith(
             (".mp4", ".webm", ".mov", ".m4v"))
     typ = _norm_type(_first(it, ["contentType", "type", "assetType",
-                                  "mediaType", "content_type"], "vector"))
+                                  "mediaType", "content_type", "asset_type"], "vector"))
     preview = _url_of(_first(it, ["previewUrl", "videoUrl", "preview_url",
                                    "mp4Url", "videoPreviewUrl", "video_preview",
                                    "previewVideo", "renditionUrl", "previews",
@@ -981,7 +983,8 @@ def _normalize_item(it):
     if isinstance(kw, list):
         kw = ", ".join(str(x.get("name", x)) if isinstance(x, dict) else str(x) for x in kw)
     ai_val = _first(it, ["isAiGenerated", "isAI", "ai", "isGenerativeAI",
-                          "generativeAI", "is_ai", "aiGenerated"], False)
+                          "generativeAI", "is_ai", "aiGenerated",
+                          "is_ai_generated"], False)
     return dict(
         title=str(_first(it, ["title", "name", "caption"], "Untitled")),
         type=typ,
@@ -1149,6 +1152,48 @@ def _paginate(results, page):
     start = (page - 1) * PER_PAGE
     return results[start:start + PER_PAGE], (len(results) == page * PER_PAGE and page < MAX_PAGE)
 
+def rapidapi_search(q, typ, sort="relevance", ai="all", needed=PER_PAGE):
+    """Keyword search via RapidAPI Omkar Adobe Stock Scraper (free
+    1,000 calls/month, 100 assets/call). Cached 7 days like Apify."""
+    q_key = "rapidapi:" + (q or "").strip().lower()
+    base = (q_key, typ or "all", sort or "relevance", ai or "all", "", "")
+    key = base + (needed,)
+    with _lock:
+        now = time.time()
+        candidates = [(k[6], v[1], v[2] if len(v) > 2 else 0)
+                      for k, v in _APIFY_CACHE.items()
+                      if k[:6] == base and k[6] >= needed and v[0] > now and v[1]]
+        if candidates:
+            candidates.sort(key=lambda c: c[0])
+            return [dict(x) for x in candidates[0][1][:needed]], candidates[0][2]
+    pages = max(1, -(-needed // 100))
+    out, total = [], 0
+    for pg in range(1, pages + 1):
+        params = {"query": q, "page": pg, "ai_generated": "all",
+                  "editorial": "all"}
+        if typ and typ != "all":
+            params["asset_type"] = typ
+        url = (f"https://{RAPIDAPI_HOST}/assets/search?"
+               + urllib.parse.urlencode(params))
+        req = urllib.request.Request(url, headers={
+            "X-RapidAPI-Key": RAPIDAPI_KEY, "X-RapidAPI-Host": RAPIDAPI_HOST})
+        try:
+            with urllib.request.urlopen(req, timeout=60) as r:
+                data = json.loads(r.read().decode("utf-8", "replace"))
+        except urllib.error.HTTPError as e:
+            raise RuntimeError(f"RapidAPI HTTP {e.code}")
+        items = data.get("results") or []
+        total = max(total, _num((data.get("pagination") or {}).get("total")))
+        out += [x for x in (_normalize_item(it) for it in items) if x]
+        if len(items) < 100:
+            break
+    result = _filter_sort(out, "", typ, sort, ai)[:needed]
+    if result:
+        with _lock:
+            _APIFY_CACHE[key] = (time.time() + _APIFY_CACHE_TTL,
+                                 [dict(x) for x in result], total)
+    return result, total
+
 def search(q, typ, sort="relevance", ai="all", page=1, contributor="", asset=""):
     # Empty keyword: no feed, no Apify fetch — caller shows a prompt.
     if not (q or "").strip() and not contributor and not asset:
@@ -1159,6 +1204,16 @@ def search(q, typ, sort="relevance", ai="all", page=1, contributor="", asset="")
         if contributor:
             return sample_contributor(contributor, sort)
         return sample_search(q, typ, sort, ai)
+    # RapidAPI free first for keyword search; Apify is the backup and
+    # still handles contributor/asset lookups.
+    if RAPIDAPI_KEY and not contributor and not asset:
+        try:
+            results, total = rapidapi_search(q, typ, sort, ai,
+                                             needed=page * PER_PAGE)
+            if results:
+                return results, "live", None, total
+        except Exception:
+            pass  # fall through to Apify
     if APIFY_TOKEN:
         try:
             results, total = apify_search(q, typ, sort, ai, needed=page * PER_PAGE,
@@ -2989,6 +3044,7 @@ class H(BaseHTTPRequestHandler):
                              "razorpay_webhook": bool(RAZORPAY_WEBHOOK_SECRET),
                              "auth_secret": AUTH_SECRET_SOURCE,
                              "visitors_store": visitors_store(),
+                             "rapidapi": bool(RAPIDAPI_KEY),
                              "session_days": SESSION_DAYS})
         elif u.path == "/api/me":
             user = self.current_user()
