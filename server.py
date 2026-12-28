@@ -1169,10 +1169,18 @@ def rapidapi_search(q, typ, sort="relevance", ai="all", needed=PER_PAGE):
     pages = max(1, -(-needed // 100))
     out, total = [], 0
     for pg in range(1, pages + 1):
-        params = {"query": q, "page": pg, "ai_generated": "all",
-                  "editorial": "all"}
+        params = {"query": q, "page": pg}
+        if ai == "ai":
+            params["ai"] = "only"
+        elif ai == "exclude":
+            params["ai"] = "exclude"
+        # ai=all: omit param = include both (ai=all is HTTP 400)
         if typ and typ != "all":
-            params["asset_type"] = typ
+            params["type"] = typ
+        _rsort = {"most_downloaded": "downloads", "newest": "newest",
+                  "featured": "popularity", "undiscovered": "undiscovered"}
+        if sort in _rsort:
+            params["sort"] = _rsort[sort]
         url = (f"https://{RAPIDAPI_HOST}/assets/search?"
                + urllib.parse.urlencode(params))
         req = urllib.request.Request(url, headers={
@@ -1181,9 +1189,14 @@ def rapidapi_search(q, typ, sort="relevance", ai="all", needed=PER_PAGE):
             with urllib.request.urlopen(req, timeout=60) as r:
                 data = json.loads(r.read().decode("utf-8", "replace"))
         except urllib.error.HTTPError as e:
-            raise RuntimeError(f"RapidAPI HTTP {e.code}")
+            try:
+                body = e.read().decode("utf-8", "replace")
+            except Exception:
+                body = ""
+            snippet = body.replace(RAPIDAPI_KEY, "***")[:300] if RAPIDAPI_KEY else body[:300]
+            raise RuntimeError(f"RapidAPI HTTP {e.code}: {snippet}".strip())
         items = data.get("results") or []
-        total = max(total, _num((data.get("pagination") or {}).get("total")))
+        total = max(total, _num((data.get("pagination") or {}).get("total")), _num(data.get("count")), _num(data.get("total")))
         out += [x for x in (_normalize_item(it) for it in items) if x]
         if len(items) < 100:
             break
@@ -1212,15 +1225,20 @@ def search(q, typ, sort="relevance", ai="all", page=1, contributor="", asset="")
                                              needed=page * PER_PAGE)
             if results:
                 return results, "live", None, total
-        except Exception:
-            pass  # fall through to Apify
+        except Exception as e:
+            print(f"RapidAPI search failed: {e}", flush=True)  # Render logs
+            rapid_err = str(e)
+        else:
+            rapid_err = "RapidAPI returned 0 results"
+    else:
+        rapid_err = ""
     if APIFY_TOKEN:
         try:
             results, total = apify_search(q, typ, sort, ai, needed=page * PER_PAGE,
                                           contributor=contributor, asset=asset)
             return results, "live", None, total
         except Exception as e:  # fall back, but say so — never fake live
-            return fallback(), "sample", f"Live data error: {e}", 0
+            return fallback(), "sample", f"Live data error: {rapid_err} | {e}" if rapid_err else f"Live data error: {e}", 0
     return fallback(), "sample", None, 0
 
 FAVICON_PNG_B64 = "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"
