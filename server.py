@@ -1155,10 +1155,10 @@ def _paginate(results, page):
     start = (page - 1) * PER_PAGE
     return results[start:start + PER_PAGE], (len(results) == page * PER_PAGE and page < MAX_PAGE)
 
-def rapidapi_search(q, typ, sort="relevance", ai="all", needed=PER_PAGE):
+def rapidapi_search(q, typ, sort="relevance", ai="all", needed=PER_PAGE, contributor="", asset=""):
     """Keyword search via RapidAPI Omkar Adobe Stock Scraper (free
     1,000 calls/month, 100 assets/call). Cached 7 days like Apify."""
-    q_key = "rapidapi:" + (q or "").strip().lower()
+    q_key = "rapidapi:" + (q or "").strip().lower() + "|" + contributor + "|" + asset
     base = (q_key, typ or "all", sort or "relevance", ai or "all", "", "")
     key = base + (needed,)
     with _lock:
@@ -1172,7 +1172,15 @@ def rapidapi_search(q, typ, sort="relevance", ai="all", needed=PER_PAGE):
     pages = max(1, -(-needed // 100))
     out, total = [], 0
     for pg in range(1, pages + 1):
-        params = {"query": q, "page": pg}
+        params = {"page": pg}
+        if contributor:
+            params["contributor"] = contributor
+            if q:
+                params["query"] = q
+        elif asset:
+            params = {"id": asset}
+        else:
+            params["query"] = q
         if ai == "ai":
             params["ai"] = "only"
         elif ai == "exclude":
@@ -1184,7 +1192,9 @@ def rapidapi_search(q, typ, sort="relevance", ai="all", needed=PER_PAGE):
                   "featured": "popularity", "undiscovered": "undiscovered"}
         if sort in _rsort:
             params["sort"] = _rsort[sort]
-        url = (f"https://{RAPIDAPI_HOST}/assets/search?"
+        _path = ("/contributors/assets" if contributor else
+                 "/assets/details" if asset else "/assets/search")
+        url = (f"https://{RAPIDAPI_HOST}{_path}?"
                + urllib.parse.urlencode(params))
         req = urllib.request.Request(url, headers={
             "X-RapidAPI-Key": RAPIDAPI_KEY, "X-RapidAPI-Host": RAPIDAPI_HOST})
@@ -1199,11 +1209,15 @@ def rapidapi_search(q, typ, sort="relevance", ai="all", needed=PER_PAGE):
             snippet = body.replace(RAPIDAPI_KEY, "***")[:300] if RAPIDAPI_KEY else body[:300]
             raise RuntimeError(f"RapidAPI HTTP {e.code}: {snippet}".strip())
         items = data.get("results") or []
+        if asset and not items and isinstance(data, dict):
+            _one = data.get("result") or data.get("asset") or data
+            if isinstance(_one, dict) and (_one.get("id") or _one.get("title")):
+                items = [_one]
         total = max(total, _num((data.get("pagination") or {}).get("total")), _num(data.get("count")), _num(data.get("total")))
         out += [x for x in (_normalize_item(it) for it in items) if x]
         if len(items) < 100:
             break
-    result = _filter_sort(out, "", typ, sort, ai)[:needed]
+    result = _filter_sort(out, "", "all" if asset else typ, sort, ai)[:1 if asset else needed]
     if result:
         with _lock:
             _APIFY_CACHE[key] = (time.time() + _APIFY_CACHE_TTL,
@@ -1222,10 +1236,11 @@ def search(q, typ, sort="relevance", ai="all", page=1, contributor="", asset="")
         return sample_search(q, typ, sort, ai)
     # RapidAPI free first for keyword search; Apify is the backup and
     # still handles contributor/asset lookups.
-    if RAPIDAPI_KEY and not contributor and not asset:
+    if RAPIDAPI_KEY:
         try:
             results, total = rapidapi_search(q, typ, sort, ai,
-                                             needed=page * PER_PAGE)
+                                             needed=page * PER_PAGE,
+                                             contributor=contributor, asset=asset)
             if results:
                 return results, "live", None, total
         except Exception as e:
