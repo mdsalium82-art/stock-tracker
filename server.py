@@ -900,6 +900,9 @@ def _normalize_item(it):
         return None
     downloads = _num(_first(it, ["downloads", "downloadCount", "totalDownloads",
                                   "downloadsCount", "download_count"], 0))
+    _stats = it.get("stats") if isinstance(it.get("stats"), dict) else {}
+    if not downloads:
+        downloads = _num(_stats.get("downloads"))
     uploaded, up_dt = _norm_date(_first(
         it, ["uploadDate", "uploaded", "dateUploaded", "upload_date",
              "createdAt", "created_at", "uploadedAt", "uploaded_at", "date"], ""))
@@ -1001,7 +1004,7 @@ def _normalize_item(it):
         thumbnailUrl=str(thumb) if str(thumb).startswith("http") else "",
         previewUrl=preview,
         search_query=str(_first(it, ["searchQuery", "search_query", "query"], "") or ""),
-        views=_num(_first(it, ["viewCount", "views", "view_count"], 0)),
+        views=_num(_first(it, ["viewCount", "views", "view_count"], 0)) or _num(_stats.get("views")),
         similar=_num(_first(it, ["similarAssets", "similarCount",
                                    "similar_assets"], 0)))
 
