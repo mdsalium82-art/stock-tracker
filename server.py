@@ -974,7 +974,33 @@ def _normalize_item(it):
     thumb = _url_of(_first(it, ["thumbnailUrl", "thumbnail_url", "thumbnail",
                                  "thumbUrl", "thumb", "imageUrl", "image_url",
                                  "image", "posterUrl", "poster_url", "poster",
-                                 "previewImageUrl", "preview_image"], ""))
+                                 "previewImageUrl", "preview_image",
+                                 "compUrl", "comp_url", "compImageUrl",
+                                 "largeThumbnailUrl", "smallThumbnailUrl",
+                                 "mediaUrl", "media_url", "src", "href"], ""))
+    if not str(thumb).startswith("http"):
+        # Nested shapes (media/images/renditions/files/…): take the
+        # first real image URL anywhere in the item, preferring ftcdn.
+        found = []
+        def _scan(v, depth=0):
+            if depth > 4 or len(found) > 20:
+                return
+            if isinstance(v, dict):
+                for k2, v2 in v.items():
+                    if k2.lower() in ("avatar", "avatarurl", "profileimage",
+                                      "profile_image", "logo"):
+                        continue
+                    _scan(v2, depth + 1)
+            elif isinstance(v, list):
+                for v2 in v[:10]:
+                    _scan(v2, depth + 1)
+            elif isinstance(v, str) and v.startswith("http"):
+                low = v.lower().split("?")[0]
+                if low.endswith((".jpg", ".jpeg", ".png", ".webp")):
+                    found.append(v)
+        _scan(it)
+        thumb = next((u for u in found if "ftcdn" in u),
+                     found[0] if found else thumb)
     if _is_video_url(thumb):  # thumbnail field actually holds the video
         preview = preview or thumb
         thumb = ""
@@ -1290,11 +1316,13 @@ def search(q, typ, sort="relevance", ai="all", page=1, contributor="", asset="")
             return results, "live", None, total
         except Exception as e:  # fall back, but say so — never fake live
             err = f"Live data error: {rapid_err} | {e}" if rapid_err else f"Live data error: {e}"
-            # A single-asset lookup must never show a sample design as
-            # if it were that image; empty + error is honest.
-            return ([] if asset else fallback()), "sample", err, 0
-    if asset and rapid_err:  # RapidAPI configured but failed, no Apify
-        return [], "sample", f"Live data error: {rapid_err}", 0
+            # Asset/contributor lookup must never show sample designs
+            # (emoji cards) as if they were that image/portfolio;
+            # empty + error is honest.
+            return ([] if (asset or contributor) else fallback()), "sample", err, 0
+    if asset or contributor:  # never sample cards for ID lookups
+        return [], "sample", (f"Live data error: {rapid_err}"
+                              if rapid_err else None), 0
     return fallback(), "sample", None, 0
 
 FAVICON_PNG_B64 = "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"
@@ -1682,13 +1710,13 @@ __PRICING_CSS__</style></head><body>
  </section>
  <section class="searchcard" id="searchSec">
   <form class="bar" id="f">
-   <div class="in">🔍<input id="q" placeholder="Search keyword, e.g. id card icon" autocomplete="off">
+   <div class="in">🔍<input id="q" placeholder="ছবির ID / Adobe link / keyword — এখানে দিন" autocomplete="off">
    <button type="button" class="paste" id="pasteBtn">Paste</button></div>
    <button class="go" type="submit">Search</button>
    <button type="button" class="ghost" id="imgBtn">🖼 Search by Image</button>
    <button type="button" class="ghost" id="savedBtn">♥ Saved</button>
   </form>
-  <p class="hint">💡 Paste an <b>Asset ID</b> or Adobe asset link above to see that single asset's downloads. Track a contributor in <b>Portfolio</b>.</p>
+  <p class="hint">💡 <b>ছবির ID</b> বা Adobe link উপরের box-এ দিন — ওই একটা ছবির downloads দেখাবে। Contributor-এর সব ছবি দেখতে নিচে <b>Portfolio Tracker</b>।</p>
   <div class="filters">
    <div class="f"><label for="sort">Sort By</label>
     <select id="sort">
@@ -1731,7 +1759,7 @@ __PRICING_CSS__</style></head><body>
  </section>
  <section class="panel" id="portfolioPanel">
   <h2>💼 Portfolio Tracker</h2>
-  <p style="color:var(--mut);margin-bottom:14px">Paste an Adobe Stock contributor profile link or contributor ID to track their downloads here. An Adobe <b>asset link</b> tracks that single image; for a bare <b>image ID</b> use the Search box above.</p>
+  <p style="color:var(--mut);margin-bottom:14px">👤 এখানে <b>contributor</b>-এর profile link / contributor ID দিন — তার সব ছবির downloads দেখাবে। একটা ছবির ID দিতে চাইলে নিচে <b>Search by Image → Track</b> ব্যবহার করুন।</p>
   <form class="portform" id="portForm">
    <div class="in">👤<input id="portInput" placeholder="https://stock.adobe.com/contributor/207193819  or  207193819" autocomplete="off">
    <button type="button" class="paste" id="portPaste">Paste</button></div>
@@ -1739,11 +1767,12 @@ __PRICING_CSS__</style></head><body>
   </form>
   <div class="tracked" id="trackedList"></div>
   <div class="imgsearch" id="imgSearch">
-   <h3>🖼 Search by Image</h3>
-   <p style="color:var(--mut)">Upload an image or paste an image link, check the keywords, then press Enter to search.</p>
+   <h3>🖼 Search by Image — ছবি দিয়ে খুঁজুন / Track করুন</h3>
+   <p style="color:var(--mut)">🎯 <b>একটা ছবি Track করতে:</b> নিচের box-এ <b>ছবির ID</b> বা Adobe link দিয়ে <b>Track</b> চাপুন। অথবা ছবি upload / image link দিয়ে keywords search করুন।</p>
    <div class="imgrow">
     <label class="imgfile">📁 Choose image<input type="file" id="imgFile" accept="image/*"></label>
-    <div class="in">🔗<input type="text" id="imgUrl" placeholder="…or paste image URL" autocomplete="off"></div>
+    <div class="in">🔗<input type="text" id="imgUrl" placeholder="ছবির ID / Adobe link / image URL এখানে দিন" autocomplete="off"></div>
+    <button type="button" class="go" id="imgTrackBtn">🎯 Track করুন</button>
    </div>
    <img id="imgPreview" alt="Selected image preview">
    <div class="imgrow">
@@ -2406,15 +2435,37 @@ $('imgFile').addEventListener('change',e=>{
  rd.readAsDataURL(f);
  if(!kw){showToast('Type keywords for this image');$('imgKw').focus()}
 });
+function trackFromImageBox(){
+ const raw=($('imgUrl').value||'').trim()||($('imgKw').value||'').trim();
+ if(!raw){showToast('ছবির ID বা Adobe link দিন');$('imgUrl').focus();return}
+ if(/contributor\/\d+/i.test(raw)){runProfile(extractContributorId(raw),true);return}
+ const aid=extractAssetId(raw);
+ if(aid){runAsset(aid,true);
+  setTimeout(()=>$('grid').scrollIntoView({behavior:'smooth',block:'start'}),600);
+  return}
+ showToast('ছবির ID পাওয়া যায়নি — ID বা Adobe link দিন');$('imgUrl').focus();
+}
+$('imgTrackBtn').onclick=trackFromImageBox;
+$('imgUrl').addEventListener('keydown',e=>{
+ if(e.key==='Enter'){e.preventDefault();
+  const raw=$('imgUrl').value.trim();
+  if(extractAssetId(raw)||/contributor\/\d+/i.test(raw))trackFromImageBox();
+  else runImageSearch();}
+});
 $('imgUrl').addEventListener('input',()=>{
  const u=$('imgUrl').value.trim();
  if(!u){showImgPreview('');return}
+ if(extractAssetId(u)&&!/^https?:\/\//i.test(u)){showImgPreview('');return}
  showImgPreview(u);
  const kw=keywordsFromName(u);
  if(kw)$('imgKw').value=kw;
 });
 function runImageSearch(){
+ const rawUrl=$('imgUrl').value.trim();
+ if(rawUrl&&(extractAssetId(rawUrl)||/contributor\/\d+/i.test(rawUrl))){
+  trackFromImageBox();return}
  let kw=$('imgKw').value.trim();
+ if(extractAssetId(kw)){trackFromImageBox();return}
  if(!kw)kw=keywordsFromName($('imgUrl').value)||
   keywordsFromName(($('imgFile').files[0]||{}).name);
  if(!kw){
@@ -2579,7 +2630,7 @@ function renderCards(){
    media='<video class="preview" muted loop playsinline preload="metadata" data-lightbox="'+i+'" title="Click to enlarge" style="cursor:zoom-in" src="'+esc(vidSrc)+'"'+(poster?' poster="'+esc(poster)+'"':'')+'></video>'+
     '<button type="button" class="playbtn" aria-label="Play preview">▶</button>';
   }else{
-   const still=poster?'<img src="'+esc(poster)+'" alt="" data-lightbox="'+i+'" title="Click to enlarge">'
+   const still=poster?'<img src="'+esc(poster)+'" alt="" loading="lazy" referrerpolicy="no-referrer" onerror="this.outerHTML=\'<span style=&quot;font-size:64px;cursor:zoom-in&quot; data-lightbox=&quot;'+i+'&quot;>'+(ICONS[a.icon]||'🪪')+'</span>\'" data-lightbox="'+i+'" title="Click to enlarge">'
     :'<span style="font-size:64px;cursor:zoom-in" data-lightbox="'+i+'" title="Click to enlarge">'+(ICONS[a.icon]||'🪪')+'</span>';
    media=still+(isVid?'<button type="button" class="playbtn" data-lightbox="'+i+'" aria-label="Play video preview">▶</button>':'');
   }
@@ -2628,7 +2679,9 @@ function renderCards(){
  }).join('')
  :(currentMode.asset
    ?'<div class="empty"><h3>এই ID-র ছবি পাওয়া যায়নি</h3><p>Asset ID '+esc(currentMode.asset)+' — ID ঠিক আছে কিনা দেখুন, অথবা Adobe asset link paste করুন। আবার Search চাপুন।</p></div>'
-   :'<div class="empty"><h3>No results found</h3><p>Try another keyword, e.g. “wedding”, “dental”, “solar”, or clear the AI / content-type filters.</p></div>');
+   :(currentMode.contributor
+   ?'<div class="empty"><h3>এই contributor-এর ছবি পাওয়া যায়নি</h3><p>Contributor ID '+esc(currentMode.contributor)+' — এটা যদি <b>ছবির ID</b> হয়, তাহলে Search by Image box-এ দিয়ে <b>🎯 Track</b> চাপুন।</p></div>'
+   :'<div class="empty"><h3>No results found</h3><p>Try another keyword, e.g. “wedding”, “dental”, “solar”, or clear the AI / content-type filters.</p></div>'));
  bindVideos();
 }
 function bindVideos(){
