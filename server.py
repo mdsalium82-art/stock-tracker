@@ -2626,7 +2626,9 @@ function renderCards(){
    (kws.length?'<div class="kwchips">'+kwChips+'</div>':'')+'</div>'+
    '</div></article>';
  }).join('')
- :'<div class="empty"><h3>No results found</h3><p>Try another keyword, e.g. “wedding”, “dental”, “solar”, or clear the AI / content-type filters.</p></div>';
+ :(currentMode.asset
+   ?'<div class="empty"><h3>এই ID-র ছবি পাওয়া যায়নি</h3><p>Asset ID '+esc(currentMode.asset)+' — ID ঠিক আছে কিনা দেখুন, অথবা Adobe asset link paste করুন। আবার Search চাপুন।</p></div>'
+   :'<div class="empty"><h3>No results found</h3><p>Try another keyword, e.g. “wedding”, “dental”, “solar”, or clear the AI / content-type filters.</p></div>');
  bindVideos();
 }
 function bindVideos(){
@@ -3332,7 +3334,8 @@ class H(BaseHTTPRequestHandler):
         u = urlparse(self.path); qs = parse_qs(u.query)
         if u.path == "/":
             self._send(200, render_page(), "text/html; charset=utf-8",
-                       self._count_homepage_visit())
+                       self._count_homepage_visit()
+                       + [("Cache-Control", "no-cache")])
         elif u.path == "/health":
             self._json(200, {"ok": True, "source": "live" if APIFY_TOKEN else "sample",
                              "accounts": "supabase" if (SUPABASE_URL and SUPABASE_SERVICE_KEY) else "local",
@@ -3433,6 +3436,11 @@ class H(BaseHTTPRequestHandler):
             contributor = ""  # asset lookup wins over a stale contributor param
         if not qs.get("q", [""])[0].strip() and not contributor and not asset:
             count = False  # empty search: nothing fetched, no quota
+        if asset or contributor:
+            # Tracking a single image / contributor is the core tracker
+            # feature, not a keyword search: never block it on the
+            # daily search limit (owner hit 429 and saw nothing).
+            count = False
         user = self.current_user()
         headers = []
         if user and is_disabled(user):
