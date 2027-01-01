@@ -176,21 +176,41 @@ def _rdp(points, eps):
 
 
 def _chaikin(points, passes=2):
+    # corner-preserving: sharp turns (square icon corners) stay sharp
     for _ in range(passes):
         if len(points) < 3:
             break
+        corners = set()
+        for i in range(1, len(points) - 1):
+            ax, ay = points[i][0] - points[i-1][0], points[i][1] - points[i-1][1]
+            bx, by = points[i+1][0] - points[i][0], points[i+1][1] - points[i][1]
+            la, lb = math.hypot(ax, ay), math.hypot(bx, by)
+            if la and lb and (ax*bx + ay*by) / (la*lb) < 0.35:
+                corners.add(i)
         out = [points[0]]
         for i in range(len(points) - 1):
             (x1, y1), (x2, y2) = points[i], points[i + 1]
-            out.append((x1 * .75 + x2 * .25, y1 * .75 + y2 * .25))
-            out.append((x1 * .25 + x2 * .75, y1 * .25 + y2 * .75))
+            if i in corners:
+                out.append((x1, y1))
+            else:
+                out.append((x1 * .75 + x2 * .25, y1 * .75 + y2 * .25))
+            if (i + 1) in corners:
+                out.append((x2, y2))
+            else:
+                out.append((x1 * .25 + x2 * .75, y1 * .25 + y2 * .75))
         out.append(points[-1])
         points = out
     return points
 
 
 def trace_layers(w, h, layers):
-    """layers: [(ink_pixel_set, '#rrggbb')]. Returns (svg, path_count)."""
+    """layers: [(ink_pixel_set, '#rrggbb')]. Returns (svg, path_count).
+
+    Auto hybrid: the tool itself decides per segment — thin elongated
+    parts become editable centerline strokes; thick/blob parts become
+    exact filled outline paths (preserving small detail and white
+    negative spaces). No user choice needed.
+    """
     parts = [f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w} {h}" '
              f'width="{w}" height="{h}">']
     total = 0
@@ -199,35 +219,214 @@ def trace_layers(w, h, layers):
             continue
         dist = distance_map(pts, w, h)
         skel = zhang_suen(pts, w, h)
-        out = []
+        segs = []
         for path in skeleton_paths(skel, w, h):
-            if len(path) == 1:
-                p = path[0]
-                y, x = divmod(p, w)
-                wdt = max(2.0, 2 * dist.get(p, 1.0))
-                out.append(f'<path stroke-width="{wdt:.1f}" '
-                           f'd="M{x:.1f} {y:.1f}h0.1"/>')
-                continue
-            widths = sorted(2 * dist.get(p, 1.0) for p in path)
+            widths = sorted(max(1.0, 2 * dist.get(p, 1.0) - 1.0) for p in path)
             med_w = widths[len(widths) // 2]
-            length = 0.0
             xy = []
             for p in path:
                 y, x = divmod(p, w)
                 xy.append((float(x), float(y)))
-            for i in range(len(xy) - 1):
-                length += math.hypot(xy[i + 1][0] - xy[i][0],
-                                     xy[i + 1][1] - xy[i][1])
-            # prune tiny skeleton hairs only
-            if length < med_w * 0.45 and len(path) < 6:
+            length = sum(math.hypot(xy[i + 1][0] - xy[i][0],
+                                    xy[i + 1][1] - xy[i][1])
+                         for i in range(len(xy) - 1))
+            xs = [q[0] for q in xy]; ys = [q[1] for q in xy]
+            segs.append({"path": path, "xy": xy, "w": med_w,
+                         "len": length, "maxw": widths[-1],
+                         "bw": max(xs) - min(xs), "bh": max(ys) - min(ys)})
+        if not segs:
+            continue
+        # typical line width: length-weighted 40th percentile of seg widths
+        order = sorted(segs, key=lambda s: s["w"])
+        tot_len = sum(max(s["len"], 1.0) for s in order)
+        acc, baseline = 0.0, order[-1]["w"]
+        for s in order:
+            acc += max(s["len"], 1.0)
+            if acc >= 0.40 * tot_len:
+                baseline = s["w"]
+                break
+        thick = max(1.9 * baseline, baseline + 8.0)
+        # connected components: a mostly-filled component (avg width well
+        # above line width) is traced as exact fill as a whole, so small
+        # filled icons/details never melt into thick strokes
+        comp = {}
+        comps = []
+        for p0 in pts:
+            if p0 in comp:
                 continue
-            xy = _chaikin(_rdp(xy, 1.1), 2)
-            d = 'M' + 'L'.join(f'{x:.1f} {y:.1f}' for x, y in xy)
-            out.append(f'<path stroke-width="{max(1.2, med_w):.1f}" d="{d}"/>')
-        if out:
-            total += len(out)
-            parts.append(f'<g fill="none" stroke="{color}" '
-                         f'stroke-linecap="round" stroke-linejoin="round">'
-                         + ''.join(out) + '</g>')
-    parts.append('</svg>')
-    return '\n'.join(parts), total
+            cid = len(comps)
+            stack, area = [p0], 0
+            comp[p0] = cid
+            minx = maxx = p0 % w; miny = maxy = p0 // w
+            while stack:
+                q = stack.pop(); area += 1
+                qy, qx = divmod(q, w)
+                minx = min(minx, qx); maxx = max(maxx, qx)
+                miny = min(miny, qy); maxy = max(maxy, qy)
+                for dy, dx in DIRS:
+                    ny, nx = qy + dy, qx + dx
+                    if 0 <= nx < w and 0 <= ny < h:
+                        r = ny * w + nx
+                        if r in pts and r not in comp:
+                            comp[r] = cid; stack.append(r)
+            comps.append({"area": area, "skellen": 0.0,
+                          "bw": maxx - minx, "bh": maxy - miny})
+        for s in segs:
+            s["cid"] = comp.get(s["path"][0], -1)
+            if s["cid"] >= 0:
+                comps[s["cid"]]["skellen"] += max(s["len"], 1.0)
+        for c in comps:
+            avg_w = c["area"] / max(c["skellen"], 1.0)
+            c["fill_all"] = (
+                avg_w > 1.55 * baseline
+                or (avg_w > 1.18 * baseline
+                    and max(c["bw"], c["bh"]) < 12 * baseline))
+        for s in segs:
+            blob = (s["w"] > 1.12 * baseline and s["w"] > baseline + 2.0
+                    and s["len"] < 3.2 * s["w"])
+            closed = (len(s["xy"]) > 3
+                      and math.hypot(s["xy"][0][0] - s["xy"][-1][0],
+                                     s["xy"][0][1] - s["xy"][-1][1]) <= 2.0
+                      and max(s["bw"], s["bh"]) < 8 * s["w"])
+            s["fill"] = (s["w"] > thick or blob or closed
+                         or len(s["path"]) == 1
+                         or (s["cid"] >= 0 and comps[s["cid"]]["fill_all"]))
+            # tiny skeleton hair on a thick body: drop, fill covers it
+            s["drop"] = (not s["fill"] and s["len"] < s["w"] * 0.45
+                         and len(s["path"]) < 6)
+        seg_of = {}
+        for i, s in enumerate(segs):
+            for p in s["path"]:
+                seg_of.setdefault(p, i)
+        label = _assign_regions(pts, skel, seg_of, w, h)
+        fill_region = {p for p, i in label.items() if segs[i]["fill"]}
+        # ink not reached by any skeleton segment: keep as fill, never lose
+        fill_region |= {p for p in pts if p not in label}
+        out = []
+        if fill_region:
+            loops = [_simplify_loop(lp) for lp in
+                     _contour_loops(fill_region, w, h)]
+            d = "".join(
+                "M" + "L".join(f"{x:.1f} {y:.1f}" for x, y in lp) + "Z"
+                for lp in loops if len(lp) >= 3)
+            if d:
+                out.append(f'<path fill="{color}" fill-rule="evenodd" '
+                           f'stroke="none" d="{d}"/>')
+        stroke_out = []
+        for s in segs:
+            if s["fill"] or s["drop"]:
+                continue
+            xy = _chaikin(_rdp(s["xy"], 1.1), 2)
+            d = "M" + "L".join(f"{x:.1f} {y:.1f}" for x, y in xy)
+            if len(xy) == 1:
+                d += "h0.1"
+            stroke_out.append(
+                f'<path stroke-width="{max(1.2, s["w"]):.1f}" d="{d}"/>')
+        if stroke_out:
+            out.append(f'<g fill="none" stroke="{color}" '
+                       f'stroke-linecap="round" stroke-linejoin="round">'
+                       + "".join(stroke_out) + "</g>")
+        total += len(stroke_out) + (1 if fill_region else 0)
+        parts.extend(out)
+    parts.append("</svg>")
+    return "\n".join(parts), total
+
+
+def _contour_loops(region, w, h):
+    """Boundary loops (crack following) of a pixel set. Interior on right."""
+    edges = {}
+    def add(a, b):
+        edges.setdefault(a, []).append(b)
+    for p in region:
+        y, x = divmod(p, w)
+        if y == 0 or (p - w) not in region:
+            add((x, y), (x + 1, y))            # top, eastward
+        if y == h - 1 or (p + w) not in region:
+            add((x + 1, y + 1), (x, y + 1))    # bottom, westward
+        if x == 0 or (p - 1) not in region:
+            add((x, y + 1), (x, y))            # left, northward
+        if x == w - 1 or (p + 1) not in region:
+            add((x + 1, y), (x + 1, y + 1))    # right, southward
+    loops = []
+    # direction index: 0=E 1=S 2=W 3=N (y down)
+    def dir_of(a, b):
+        if b[0] > a[0]: return 0
+        if b[1] > a[1]: return 1
+        if b[0] < a[0]: return 2
+        return 3
+    while edges:
+        start = next(iter(edges))
+        loop = [start]
+        cur = start
+        prev_dir = None
+        while True:
+            outs = edges.get(cur)
+            if not outs:
+                break
+            if prev_dir is None or len(outs) == 1:
+                nxt = outs.pop()
+            else:
+                # prefer right turn, then straight, then left, then back
+                pref = [(prev_dir + 1) % 4, prev_dir,
+                        (prev_dir + 3) % 4, (prev_dir + 2) % 4]
+                nxt = None
+                for pd in pref:
+                    for cand in outs:
+                        if dir_of(cur, cand) == pd:
+                            nxt = cand
+                            break
+                    if nxt is not None:
+                        break
+                outs.remove(nxt)
+            if not outs:
+                edges.pop(cur, None)
+            prev_dir = dir_of(cur, nxt)
+            cur = nxt
+            if cur == start:
+                break
+            loop.append(cur)
+            if len(loop) > 4 * len(region) + 10:
+                break
+        if len(loop) >= 4:
+            loops.append(loop)
+    return loops
+
+
+def _simplify_loop(loop, eps=1.0):
+    # drop collinear points
+    pts = []
+    n = len(loop)
+    for i in range(n):
+        ax, ay = loop[i - 1]; bx, by = loop[i]; cx, cy = loop[(i + 1) % n]
+        if (bx - ax) * (cy - by) != (by - ay) * (cx - bx):
+            pts.append((float(bx), float(by)))
+    if len(pts) < 4:
+        return pts
+    # RDP on closed loop: split at farthest pair approx via two halves
+    half = len(pts) // 2
+    a = _rdp(pts[:half + 1], eps)
+    b = _rdp(pts[half:] + [pts[0]], eps)
+    out = a[:-1] + b[:-1]
+    return out if len(out) >= 3 else pts
+
+
+def _assign_regions(pts, skel, seg_of, w, h):
+    """Each ink pixel -> nearest skeleton segment (multi-source BFS)."""
+    label = {}
+    dq = deque()
+    for p in skel:
+        if p in seg_of:
+            label[p] = seg_of[p]
+            dq.append(p)
+    while dq:
+        p = dq.popleft()
+        y, x = divmod(p, w)
+        for dy, dx in DIRS:
+            ny, nx = y + dy, x + dx
+            if nx < 0 or nx >= w or ny < 0 or ny >= h:
+                continue
+            q = ny * w + nx
+            if q in pts and q not in label:
+                label[q] = label[p]
+                dq.append(q)
+    return label
