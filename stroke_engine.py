@@ -203,6 +203,57 @@ def _chaikin(points, passes=2):
     return points
 
 
+def _fit_ellipse(xy):
+    """Perfect circle/ellipse fit for a closed loop, else None.
+
+    Shape-aware like Illustrator shape layers: a near-circular closed
+    loop becomes a true arc path instead of a wobbly polygon. Squares
+    and gears are rejected by radius variance.
+    """
+    if len(xy) < 12:
+        return None
+    xs=[q[0] for q in xy]; ys=[q[1] for q in xy]
+    bw=max(xs)-min(xs); bh=max(ys)-min(ys)
+    if bw < 8 or bh < 8 or not (0.45 <= bw/max(bh,1) <= 2.2):
+        return None
+    cx=(max(xs)+min(xs))/2; cy=(max(ys)+min(ys))/2
+    rx,ry=bw/2,bh/2
+    errs=[]; angs=[]
+    for x,y in xy:
+        v=((x-cx)/rx)**2+((y-cy)/ry)**2
+        errs.append(abs(math.sqrt(v)-1.0))
+        angs.append(math.atan2(y-cy,x-cx))
+    if sum(errs)/len(errs) > 0.045 or max(errs) > 0.14:
+        return None
+    angs.sort()
+    gaps=[angs[i+1]-angs[i] for i in range(len(angs)-1)]+[angs[0]+2*math.pi-angs[-1]]
+    if max(gaps) > 1.15:  # not a full loop (arc only)
+        return None
+    return cx,cy,rx,ry
+
+
+def _ellipse_d(fit):
+    cx,cy,rx,ry=fit
+    return (f"M{cx-rx:.1f} {cy:.1f}A{rx:.1f} {ry:.1f} 0 1 0 {2*rx:.1f} 0"
+            f"A{rx:.1f} {ry:.1f} 0 1 0 {-2*rx:.1f} 0Z")
+
+
+def _straight(xy):
+    """Endpoints if segment is straight (max deviation <=1px), else None."""
+    if len(xy) < 3:
+        return None
+    (ax,ay),(bx,by)=xy[0],xy[-1]
+    dx,dy=bx-ax,by-ay; L=math.hypot(dx,dy)
+    if L < 8:
+        return None
+    dev=max(abs(dx*(ay-y)-dy*(ax-x))/L for x,y in xy)
+    if dev > 1.05:
+        return None
+    if abs(dy) <= 1.5: by=ay
+    if abs(dx) <= 1.5: bx=ax
+    return [(ax,ay),(bx,by)]
+
+
 def trace_layers(w, h, layers):
     """layers: [(ink_pixel_set, '#rrggbb')]. Returns (svg, path_count).
 
@@ -282,6 +333,10 @@ def trace_layers(w, h, layers):
                 or (avg_w > 1.18 * baseline
                     and max(c["bw"], c["bh"]) < 12 * baseline))
         for s in segs:
+            s["shape"] = _fit_ellipse(s["xy"]) if (
+                len(s["xy"]) > 12 and math.hypot(
+                    s["xy"][0][0]-s["xy"][-1][0],
+                    s["xy"][0][1]-s["xy"][-1][1]) <= 2.5) else None
             blob = (s["w"] > 1.12 * baseline and s["w"] > baseline + 2.0
                     and s["len"] < 3.2 * s["w"])
             closed = (len(s["xy"]) > 3
@@ -291,6 +346,8 @@ def trace_layers(w, h, layers):
             s["fill"] = (s["w"] > thick or blob or closed
                          or len(s["path"]) == 1
                          or (s["cid"] >= 0 and comps[s["cid"]]["fill_all"]))
+            if s["shape"] and s["w"] <= thick:
+                s["fill"] = False  # perfect circle ring = editable stroke
             # tiny skeleton hair on a thick body: drop, fill covers it
             s["drop"] = (not s["fill"] and s["len"] < s["w"] * 0.45
                          and len(s["path"]) < 6)
@@ -304,11 +361,16 @@ def trace_layers(w, h, layers):
         fill_region |= {p for p in pts if p not in label}
         out = []
         if fill_region:
-            loops = [_simplify_loop(lp) for lp in
-                     _contour_loops(fill_region, w, h)]
-            d = "".join(
-                "M" + "L".join(f"{x:.1f} {y:.1f}" for x, y in lp) + "Z"
-                for lp in loops if len(lp) >= 3)
+            d = ""
+            for lp in _contour_loops(fill_region, w, h):
+                fit = _fit_ellipse([(float(x), float(y)) for x, y in lp])
+                if fit:
+                    d += _ellipse_d(fit)  # perfect circle/ellipse cut
+                    continue
+                lp = _simplify_loop(lp, eps=0.8)
+                if len(lp) >= 3:
+                    d += ("M" + "L".join(f"{x:.1f} {y:.1f}" for x, y in lp)
+                          + "Z")
             if d:
                 out.append(f'<path fill="{color}" fill-rule="evenodd" '
                            f'stroke="none" d="{d}"/>')
@@ -316,7 +378,12 @@ def trace_layers(w, h, layers):
         for s in segs:
             if s["fill"] or s["drop"]:
                 continue
-            xy = _chaikin(_rdp(s["xy"], 1.1), 2)
+            if s.get("shape"):
+                d = _ellipse_d(s["shape"])[:-1]  # open arc pair, stroke
+                stroke_out.append(
+                    f'<path stroke-width="{max(1.2, s["w"]):.1f}" d="{d}"/>')
+                continue
+            xy = _straight(s["xy"]) or _chaikin(_rdp(s["xy"], 1.1), 2)
             d = "M" + "L".join(f"{x:.1f} {y:.1f}" for x, y in xy)
             if len(xy) == 1:
                 d += "h0.1"
