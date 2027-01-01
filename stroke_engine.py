@@ -1020,6 +1020,7 @@ def trace_layers(w, h, layers):
                        + "".join(segs[i]["capsule"] for i in sorted(capsule_segs))
                        + '"/>')
         stroke_out = []
+        junction_ends = {}  # skeleton endpoint -> widths of drawn segs
         for s in segs:
             if s["fill"] or s["drop"] or s.get("capsule") \
                     or s["cid"] in shape_comps:
@@ -1041,8 +1042,34 @@ def trace_layers(w, h, layers):
             closed_xy = len(xy) > 2 and math.hypot(
                 xy[0][0]-xy[-1][0], xy[0][1]-xy[-1][1]) <= 2.0
             if not closed_xy and s["len"] > 3 * s["w"]:
-                trims = [0.45 * s["w"] if s["shared"][k] >= 0.6 * s["w"]
-                         else 0.0 for k in (0, 1)]
+                # Trim only if the round cap would poke into white.
+                # At a corner junction (document top + fold) the ink
+                # continues past the endpoint, and trimming every end
+                # fragments the outline with a white notch; there the
+                # untrimmed caps overlap inside the ink blob instead.
+                trims = []
+                for k in (0, 1):
+                    trim = 0.0
+                    if s["shared"][k] >= 0.6 * s["w"] and len(xy) >= 2:
+                        end_pt = xy[0] if k == 0 else xy[-1]
+                        near_pt = xy[1] if k == 0 else xy[-2]
+                        dx, dy = end_pt[0] - near_pt[0], end_pt[1] - near_pt[1]
+                        norm = math.hypot(dx, dy)
+                        if norm > 0:
+                            ux, uy = dx / norm, dy / norm
+                            ink_hits = 0
+                            for along in (0.30, 0.50):
+                                for side in (-0.30, 0.0, 0.30):
+                                    sx = round(end_pt[0] + ux * along * s["w"]
+                                               - uy * side * s["w"])
+                                    sy = round(end_pt[1] + uy * along * s["w"]
+                                               + ux * side * s["w"])
+                                    if 0 <= sx < w and 0 <= sy < h \
+                                            and sy * w + sx in pts:
+                                        ink_hits += 1
+                            if ink_hits < 5:  # cap mostly over white
+                                trim = 0.45 * s["w"]
+                    trims.append(trim)
                 if any(trims):
                     xy = _trim_polyline(xy, trims[0], trims[1])
             d = "M" + "L".join(f"{x:.1f} {y:.1f}" for x, y in xy)
@@ -1050,6 +1077,29 @@ def trace_layers(w, h, layers):
                 d += "h0.1"
             stroke_out.append(
                 f'<path stroke-width="{max(1.2, s["w"]):.1f}" d="{d}"/>')
+            if not closed_xy:
+                for end in (0, -1):
+                    key = (round(s["xy"][end][0]), round(s["xy"][end][1]))
+                    junction_ends.setdefault(key, []).append(s["w"])
+        # Junction discs: trimming every segment end at a corner
+        # junction (document top edge + fold diagonal + fold side all
+        # ending at one point) pulls all the round caps back and
+        # leaves a white notch — the outline looks broken/fragmented.
+        # A filled disc centred on the junction, radius capped by the
+        # distance transform so it stays inside the original ink,
+        # rejoins the trimmed ends into one continuous line.
+        disc_d = ""
+        for (jx, jy), widths in junction_ends.items():
+            if len(widths) < 2 or not (0 <= jx < w and 0 <= jy < h):
+                continue
+            r = min(max(widths) * 0.62, dist.get(jy * w + jx, 0.0))
+            if r < 2.0:
+                continue
+            disc_d += (f"M{jx - r:.1f} {jy:.1f}"
+                       f"A{r:.1f} {r:.1f} 0 1 0 {jx + r:.1f} {jy:.1f}"
+                       f"A{r:.1f} {r:.1f} 0 1 0 {jx - r:.1f} {jy:.1f}Z")
+        if disc_d:
+            out.append(f'<path fill="{color}" stroke="none" d="{disc_d}"/>')
         if stroke_out:
             out.append(f'<g fill="none" stroke="{color}" '
                        f'stroke-linecap="round" stroke-linejoin="round">'
