@@ -825,18 +825,28 @@ def extract_contributor_id(text):
     return m.group(1) if m else ""
 
 def extract_asset_id(text):
-    """Pure numeric ID or Adobe asset URL -> asset ID string, else ''."""
+    """Pure numeric ID or Adobe asset URL -> asset ID string, else ''.
+
+    Accepts a bare ID, an ID with commas/spaces or an 'ID:' label, an
+    Adobe asset page link (…/images/slug/209705645, …/209705645) and an
+    ftcdn thumbnail link (…_209705645_…). Contributor links return ''.
+    """
     t = str(text or "").strip()
     if t.isdigit():
         return t
-    if "adobe.com" not in t.lower():
+    m = re.fullmatch(r"(?:asset\s*)?(?:id\s*[:#]?\s*)?([\d][\d,\s]*)", t, re.I)
+    if m:
+        digits = re.sub(r"\D", "", m.group(1))
+        return digits if len(digits) >= 5 else ""
+    low = t.lower()
+    if "adobe.com" not in low and "ftcdn.net" not in low:
         return ""
     if re.search(r"contributor/\d+", t, re.I):
         return ""
     m = re.search(r"(?:asset_id|assetId|id)=(\d{5,})", t)
     if m:
         return m.group(1)
-    m = re.search(r"/(\d{5,})(?:[/?#]|$)", t)
+    m = re.search(r"[/_-](\d{5,})(?:[/?#._-]|$)", t)
     return m.group(1) if m else ""
 
 def sample_contributor(cid, sort="most_downloaded"):
@@ -931,7 +941,8 @@ def _normalize_item(it):
                                      "author_url", "contributor_url",
                                      "creator_url"], "")
     if not contributor_url and contributor_obj:
-        contributor_url = (contributor_obj.get("url") or contributor_obj.get("authorUrl")
+        contributor_url = (contributor_obj.get("url") or contributor_obj.get("link")
+                           or contributor_obj.get("authorUrl")
                            or contributor_obj.get("contributorUrl")
                            or contributor_obj.get("creatorUrl") or "")
     contributor_url = str(contributor_url or "").strip()
@@ -1148,7 +1159,9 @@ def apify_search(q, typ, sort="relevance", ai="all", needed=PER_PAGE,
         out, total = run("quarra~adobe-stock-scraper",
                          {"contributors": [str(contributor)], "maxItems": needed})
     # Live results already match the keyword; only apply type/ai/sort locally.
-    result = _filter_sort(out, "", "all" if asset else typ, sort, ai)[:1 if asset else needed]
+    result = _filter_sort(out, "", "all" if asset else typ,
+                          "relevance" if asset else sort,
+                          "all" if asset else ai)[:1 if asset else needed]
     if result:  # cache only non-empty, so a 0-result miss retries live
         with _lock:
             _APIFY_CACHE[key] = (time.time() + (ttl or _APIFY_CACHE_TTL),
@@ -1182,7 +1195,10 @@ def rapidapi_search(q, typ, sort="relevance", ai="all", needed=PER_PAGE, contrib
             if q:
                 params["query"] = q
         elif asset:
-            params = {"id": asset}
+            # /assets/details required field is "asset", not "id":
+            # live HTTP 400 "asset: Missing data for required field;
+            # id: Unknown field" (verified 2027-01-01).
+            params = {"asset": asset}
         else:
             params["query"] = q
         if ai == "ai":
@@ -1196,6 +1212,9 @@ def rapidapi_search(q, typ, sort="relevance", ai="all", needed=PER_PAGE, contrib
                   "featured": "popularity", "undiscovered": "undiscovered"}
         if sort in _rsort:
             params["sort"] = _rsort[sort]
+        if asset:
+            # Details endpoint rejects search filters as unknown fields.
+            params = {"asset": asset}
         _path = ("/contributors/assets" if contributor else
                  "/assets/details" if asset else "/assets/search")
         url = (f"https://{RAPIDAPI_HOST}{_path}?"
@@ -1212,16 +1231,26 @@ def rapidapi_search(q, typ, sort="relevance", ai="all", needed=PER_PAGE, contrib
                 body = ""
             snippet = body.replace(RAPIDAPI_KEY, "***")[:300] if RAPIDAPI_KEY else body[:300]
             raise RuntimeError(f"RapidAPI HTTP {e.code}: {snippet}".strip())
-        items = data.get("results") or []
+        items = data.get("results") or [] if isinstance(data, dict) else []
+        if isinstance(items, dict):
+            items = [items]
         if asset and not items and isinstance(data, dict):
-            _one = data.get("result") or data.get("asset") or data
+            # Details returns the asset object itself (docs example);
+            # tolerate result/asset/data wrappers too.
+            _one = (data.get("result") or data.get("asset")
+                    or data.get("data") or data)
             if isinstance(_one, dict) and (_one.get("id") or _one.get("title")):
                 items = [_one]
         total = max(total, _num((data.get("pagination") or {}).get("total")), _num(data.get("count")), _num(data.get("total")))
         out += [x for x in (_normalize_item(it) for it in items) if x]
         if len(items) < 100:
             break
-    result = _filter_sort(out, "", "all" if asset else typ, sort, ai)[:1 if asset else needed]
+    result = _filter_sort(out, "", "all" if asset else typ,
+                          "relevance" if asset else sort,
+                          "all" if asset else ai)[:1 if asset else needed]
+    if asset and result:
+        result[0]["asset_id"] = result[0].get("asset_id") or str(asset)
+        result[0]["url"] = result[0].get("url") or f"https://stock.adobe.com/{asset}"
     if result:
         with _lock:
             _APIFY_CACHE[key] = (time.time() + _APIFY_CACHE_TTL,
@@ -1260,7 +1289,12 @@ def search(q, typ, sort="relevance", ai="all", page=1, contributor="", asset="")
                                           contributor=contributor, asset=asset)
             return results, "live", None, total
         except Exception as e:  # fall back, but say so — never fake live
-            return fallback(), "sample", f"Live data error: {rapid_err} | {e}" if rapid_err else f"Live data error: {e}", 0
+            err = f"Live data error: {rapid_err} | {e}" if rapid_err else f"Live data error: {e}"
+            # A single-asset lookup must never show a sample design as
+            # if it were that image; empty + error is honest.
+            return ([] if asset else fallback()), "sample", err, 0
+    if asset and rapid_err:  # RapidAPI configured but failed, no Apify
+        return [], "sample", f"Live data error: {rapid_err}", 0
     return fallback(), "sample", None, 0
 
 FAVICON_PNG_B64 = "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"
@@ -1697,11 +1731,11 @@ __PRICING_CSS__</style></head><body>
  </section>
  <section class="panel" id="portfolioPanel">
   <h2>💼 Portfolio Tracker</h2>
-  <p style="color:var(--mut);margin-bottom:14px">Paste an Adobe Stock contributor profile link or contributor ID to track their downloads here.</p>
+  <p style="color:var(--mut);margin-bottom:14px">Paste an Adobe Stock contributor profile link or contributor ID to track their downloads here. An Adobe <b>asset link</b> tracks that single image; for a bare <b>image ID</b> use the Search box above.</p>
   <form class="portform" id="portForm">
    <div class="in">👤<input id="portInput" placeholder="https://stock.adobe.com/contributor/207193819  or  207193819" autocomplete="off">
    <button type="button" class="paste" id="portPaste">Paste</button></div>
-   <button class="go" type="submit">Track Profile</button>
+   <button class="go" type="submit">Track</button>
   </form>
   <div class="tracked" id="trackedList"></div>
   <div class="imgsearch" id="imgSearch">
@@ -2289,9 +2323,11 @@ function extractContributorId(t){
 }
 function extractAssetId(t){
  t=String(t||'').trim();if(/^\d+$/.test(t))return t;
- if(!/adobe\.com/i.test(t)||/contributor\/\d+/i.test(t))return'';
- let m=t.match(/(?:asset_id|assetId|id)=(\d{5,})/);if(m)return m[1];
- m=t.match(/\/(\d{5,})(?:[/?#]|$)/);return m?m[1]:'';
+ let m=t.match(/^(?:asset\s*)?(?:id\s*[:#]?\s*)?([\d][\d,\s]*)$/i);
+ if(m){const d=m[1].replace(/\D/g,'');return d.length>=5?d:''}
+ if(!/(adobe\.com|ftcdn\.net)/i.test(t)||/contributor\/\d+/i.test(t))return'';
+ m=t.match(/(?:asset_id|assetId|id)=(\d{5,})/);if(m)return m[1];
+ m=t.match(/[/_-](\d{5,})(?:[/?#._-]|$)/);return m?m[1]:'';
 }
 let currentMode={};
 let trendingLoaded=false;
@@ -2318,11 +2354,15 @@ function trackedList(){return store.get('profiles',[])}
 function renderTracked(){
  const list=trackedList();const box=$('trackedList');
  box.innerHTML=list.length?'<span class="lab" style="color:var(--mut);font-weight:700">Tracked:</span>'+
-  list.map(x=>'<button type="button" class="chip" data-profile="'+esc(x.id)+'">👤 '+esc(x.name||x.id)+
-   (x.total?' · ⬇ '+fmt(x.total):'')+'</button>').join('')
-  :'<small style="color:var(--mut)">No tracked profiles yet.</small>';
+  list.map(x=>x.kind==='asset'
+   ?'<button type="button" class="chip" data-asset="'+esc(x.id)+'" title="Asset ID '+esc(x.id)+'">🖼 '+esc(x.name||('Asset '+x.id))+
+    (x.total?' · ⬇ '+fmt(x.total):'')+'</button>'
+   :'<button type="button" class="chip" data-profile="'+esc(x.id)+'">👤 '+esc(x.name||x.id)+
+    (x.total?' · ⬇ '+fmt(x.total):'')+'</button>').join('')
+  :'<small style="color:var(--mut)">No tracked profiles or images yet.</small>';
 }
 $('trackedList').addEventListener('click',e=>{
+ const a=e.target.closest('[data-asset]');if(a){runAsset(a.dataset.asset,true);return}
  const c=e.target.closest('[data-profile]');if(c)runProfile(c.dataset.profile,true);
 });
 $('portPaste').onclick=async()=>{
@@ -2331,8 +2371,15 @@ $('portPaste').onclick=async()=>{
 };
 $('portForm').addEventListener('submit',e=>{
  e.preventDefault();
- const id=extractContributorId($('portInput').value);
- if(!id){showToast('Paste a contributor link or ID');return}
+ const raw=$('portInput').value;
+ // An Adobe asset link tracks that single image here; a bare number
+ // in Portfolio is a contributor ID (bare image ID: Search box).
+ if(/(adobe\.com|ftcdn\.net)/i.test(raw)&&!/contributor\/\d+/i.test(raw)){
+  const aid=extractAssetId(raw);
+  if(aid){runAsset(aid,true);return}
+ }
+ const id=extractContributorId(raw);
+ if(!id){showToast('Paste a contributor link/ID or an Adobe asset link');return}
  runProfile(id,true);
 });
 // Search by Image (in Portfolio, together with profile link)
@@ -2381,12 +2428,19 @@ function runImageSearch(){
  setTimeout(()=>$('toolbar').scrollIntoView({behavior:'smooth',block:'start'}),600);
 }
 $('imgKw').addEventListener('keydown',e=>{if(e.key==='Enter'){e.preventDefault();runImageSearch()}});
-function saveTracked(id,patch){
- const prev=trackedList().find(x=>x.id===id)||{};
+function saveTracked(id,patch,kind){
+ kind=kind||'profile';
+ const prev=trackedList().find(x=>x.id===id&&(x.kind||'profile')===kind)||{};
  const clean={};Object.keys(patch||{}).forEach(k=>{if(patch[k]!==undefined)clean[k]=patch[k]});
- const list=trackedList().filter(x=>x.id!==id);
- list.unshift(Object.assign({id:id,name:'',country:'',total:0,assets:0},prev,clean));
+ const list=trackedList().filter(x=>!(x.id===id&&(x.kind||'profile')===kind));
+ list.unshift(Object.assign({id:id,kind:kind,name:'',country:'',total:0,assets:0},prev,clean));
  store.set('profiles',list.slice(0,20));renderTracked();
+}
+function runAsset(aid,countUsage){
+ $('q').value=aid;
+ saveTracked(aid,{},'asset');  // chip saved on attempt, like profiles
+ history.replaceState(null,'','/?asset='+encodeURIComponent(aid));
+ run(countUsage,false,{asset:aid});
 }
 function runProfile(id,countUsage){
  $('portInput').value=id;$('q').value='';
@@ -2440,7 +2494,7 @@ async function run(countUsage,keepPage,override){
   const cid=/contributor\/\d+/i.test(q)?extractContributorId(q):'';
   const aid=cid?'':extractAssetId(q);
   if(cid){currentMode={contributor:cid};saveTracked(cid)}
-  else if(aid)currentMode={asset:aid};
+  else if(aid){currentMode={asset:aid};saveTracked(aid,{},'asset')}
  }
  if(currentMode.contributor){
   history.replaceState(null,'','/?contributor='+encodeURIComponent(currentMode.contributor));
@@ -2505,7 +2559,11 @@ async function run(countUsage,keepPage,override){
  $('sComp').textContent=(lastTotal?lastTotal>50000?'High':lastTotal>5000?'Medium':'Low':d.results.length>12?'High':d.results.length>5?'Medium':'Low');
  updateProfileHead(currentMode.contributor||'');
  renderCards();
- if(currentMode.asset&&d.results.length)openLightbox(0);
+ if(currentMode.asset&&d.results.length){
+  if(d.source==='live')saveTracked(currentMode.asset,
+   {name:d.results[0].title||undefined,total:+d.results[0].downloads||0},'asset');
+  openLightbox(0);
+ }
 }
 function renderCards(){
  $('grid').innerHTML=lastResults.length?lastResults.map((a,i)=>{
