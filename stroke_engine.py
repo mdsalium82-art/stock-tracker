@@ -233,9 +233,12 @@ def _fit_ellipse(xy):
 
 
 def _ellipse_d(fit):
+    # NOTE: SVG arc endpoints are ABSOLUTE coordinates. Writing the
+    # diameter (2*rx, 0) here sent the arc to near the canvas origin,
+    # painting a huge black triangle across the result (2027-01-01 bug).
     cx,cy,rx,ry=fit
-    return (f"M{cx-rx:.1f} {cy:.1f}A{rx:.1f} {ry:.1f} 0 1 0 {2*rx:.1f} 0"
-            f"A{rx:.1f} {ry:.1f} 0 1 0 {-2*rx:.1f} 0Z")
+    return (f"M{cx-rx:.1f} {cy:.1f}A{rx:.1f} {ry:.1f} 0 1 0 {cx+rx:.1f} {cy:.1f}"
+            f"A{rx:.1f} {ry:.1f} 0 1 0 {cx-rx:.1f} {cy:.1f}Z")
 
 
 def _straight(xy):
