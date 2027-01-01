@@ -8,6 +8,10 @@ import urllib.error, urllib.parse, urllib.request
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
+try:
+    from stroke_engine import mask_from_b64, trace_layers
+except Exception:  # stroke tool optional; tracker must keep running
+    mask_from_b64 = trace_layers = None
 
 PORT = int(os.environ.get("PORT", "8000"))
 APIFY_TOKEN = os.environ.get("APIFY_TOKEN", "").strip()
@@ -1602,6 +1606,7 @@ __PRICING_CSS__</style></head><body>
   <button class="on" data-nav="search">🔍 Search</button>
   <button data-nav="trending">🔥 Trending</button>
   <button data-nav="portfolio">💼 Portfolio</button>
+  <a href="/stroke" style="padding:8px 15px;border-radius:999px;font-size:14.5px;font-weight:600;color:var(--ink);text-decoration:none">✒️ Stroke Vector</a>
  </nav>
  <div class="right">
   <button class="btn orange" id="upgradeBtn">UPGRADE</button>
@@ -2913,6 +2918,8 @@ footer{{text-align:center;color:#43597a;font-size:13px;padding:0 20px 30px}}
 <a href="/privacy">Privacy Policy</a> · <a href="/terms">Terms of Service</a></footer>
 </body></html>"""
 
+STROKE_PAGE = '<!doctype html><html lang="bn"><head><meta charset="utf-8">\n<meta name="viewport" content="width=device-width,initial-scale=1">\n<title>Stroke Vector — Image to Editable Stroke SVG</title>\n<style>\nbody{font-family:system-ui,sans-serif;background:#f4f6fb;color:#0b1e3a;margin:0}\nmain{max-width:1100px;margin:0 auto;padding:20px 14px 40px}\na{color:#ff5a00;font-weight:700;text-decoration:none}\n.drop{border:2px dashed #b9c8e2;border-radius:16px;background:#fff;padding:44px 16px;text-align:center;cursor:pointer}\n.drop.over{border-color:#ff5a00}\n.grid{display:grid;grid-template-columns:1fr 1fr;gap:16px;margin-top:16px}\n@media(max-width:720px){.grid{grid-template-columns:1fr}}\n.stage{background:#fff;border:1px solid #dbe3f0;border-radius:14px;padding:10px;min-height:220px;display:grid;place-items:center}\n.stage img,.stage svg{max-width:100%;height:auto}\nbutton{background:#071a3d;color:#fff;border:0;border-radius:999px;padding:12px 22px;font-weight:700;cursor:pointer}\nbutton:disabled{opacity:.45}\n.note{color:#43597a;font-size:14px}\n</style></head><body><main>\n<p><a href="/">← Stock Tracker</a></p>\n<h1>Stroke Vector</h1>\n<p class="note">লাইন আইকনের ছবি দিন — Python engine centerline trace করে editable Stroke SVG বানাবে। Illustrator-এ লাইনের width ও রঙ বদলানো যাবে।</p>\n<div class="drop" id="drop"><b>ছবি বাছুন</b><br><span class="note">JPG, PNG বা WebP</span></div>\n<input type="file" id="file" accept="image/*" hidden>\n<div class="grid">\n <figure><figcaption>আসল ছবি</figcaption><div class="stage"><img id="orig" alt=""></div></figure>\n <figure><figcaption>Stroke SVG</figcaption><div class="stage" id="out"><span class="note">এখানে আসবে</span></div></figure>\n</div>\n<p><button id="dl" disabled>SVG ডাউনলোড</button> <span class="note" id="msg"></span></p>\n<script>\nconst drop=document.getElementById(\'drop\'),file=document.getElementById(\'file\'),\nout=document.getElementById(\'out\'),dl=document.getElementById(\'dl\'),msg=document.getElementById(\'msg\');\nlet svg=\'\',name=\'stroke-vector\';\ndrop.onclick=()=>file.click();\n[\'dragenter\',\'dragover\'].forEach(n=>drop.addEventListener(n,e=>{e.preventDefault();drop.classList.add(\'over\')}));\n[\'dragleave\',\'drop\'].forEach(n=>drop.addEventListener(n,e=>{e.preventDefault();drop.classList.remove(\'over\')}));\ndrop.addEventListener(\'drop\',e=>{const f=e.dataTransfer.files[0];if(f)load(f)});\nfile.onchange=()=>{if(file.files[0])load(file.files[0]);file.value=\'\'};\nfunction maskB64(mask){let s=\'\';for(let i=0;i<mask.length;i+=8192)s+=String.fromCharCode.apply(null,mask.subarray(i,i+8192));return btoa(s)}\nasync function load(f){\n name=(f.name||\'stroke-vector\').replace(/\\.[^.]*$/,\'\')||\'stroke-vector\';\n const url=URL.createObjectURL(f);document.getElementById(\'orig\').src=url;\n const img=new Image();await new Promise((res,rej)=>{img.onload=res;img.onerror=rej;img.src=url});\n const scale=Math.min(1,1600/Math.max(img.naturalWidth,img.naturalHeight));\n const w=Math.max(1,Math.round(img.naturalWidth*scale)),h=Math.max(1,Math.round(img.naturalHeight*scale));\n const c=document.createElement(\'canvas\');c.width=w;c.height=h;\n const ctx=c.getContext(\'2d\',{willReadFrequently:true});ctx.drawImage(img,0,0,w,h);\n const d=ctx.getImageData(0,0,w,h).data;\n const bytes=Math.ceil(w*h/8),dark=new Uint8Array(bytes),accent=new Uint8Array(bytes);\n let dr=0,dg=0,db=0,dn=0,ar=0,ag=0,ab=0,an=0;\n for(let i=0;i<w*h;i++){const r=d[i*4],g=d[i*4+1],b=d[i*4+2],a=d[i*4+3];\n  if(a<40)continue;\n  const lum=.299*r+.587*g+.114*b,sat=Math.max(r,g,b)-Math.min(r,g,b);\n  const isAccent=sat>70&&lum>=90&&!(r>200&&g>200&&b>200);\n  if(isAccent){accent[i>>3]|=1<<(i&7);ar+=r;ag+=g;ab+=b;an++}\n  else if(lum<150){dark[i>>3]|=1<<(i&7);dr+=r;dg+=g;db+=b;dn++}}\n const hex=(r,g,b,n)=>n?\'#\'+[r/n,g/n,b/n].map(v=>Math.round(v).toString(16).padStart(2,\'0\')).join(\'\'):\'#0a1f44\';\n msg.textContent=\'Python engine trace করছে…\';dl.disabled=true;\n try{\n  const res=await fetch(\'/api/stroke\',{method:\'POST\',headers:{\'Content-Type\':\'application/json\'},\n   body:JSON.stringify({w,h,layers:[{mask:maskB64(dark),color:hex(dr,dg,db,dn)},{mask:maskB64(accent),color:hex(ar,ag,ab,an)}]})});\n  const j=await res.json();if(!res.ok||!j.svg)throw new Error(j.error||\'failed\');\n  svg=j.svg;out.innerHTML=svg;dl.disabled=false;\n  msg.textContent=j.paths+\'টা editable stroke path তৈরি।\';\n }catch(e){msg.textContent=\'Trace করা গেল না — আরেকটা ছবি দিয়ে দেখুন।\'}\n}\ndl.onclick=()=>{const a=document.createElement(\'a\');\n a.href=URL.createObjectURL(new Blob([\'<?xml version="1.0" encoding="UTF-8"?>\\n\'+svg],{type:\'image/svg+xml\'}));\n a.download=name+\'-stroke.svg\';a.click();setTimeout(()=>URL.revokeObjectURL(a.href),4000)};\n</script></main></body></html>\n'
+
 PRIVACY = legal_page("Privacy Policy", [
     ("What we collect",
      "When you create an account we store your email address and a securely hashed password "
@@ -3096,6 +3103,8 @@ class H(BaseHTTPRequestHandler):
             self._search(qs)
         elif u.path == "/api/preview":
             self._preview(qs)
+        elif u.path == "/stroke":
+            self._send(200, STROKE_PAGE, "text/html; charset=utf-8")
         elif u.path == "/privacy":
             self._send(200, PRIVACY, "text/html; charset=utf-8")
         elif u.path == "/terms":
@@ -3233,6 +3242,23 @@ class H(BaseHTTPRequestHandler):
                 raw, self.headers.get("X-Razorpay-Signature"))
             return self._json(status, payload)
         body = self._read_json()
+        if u.path == "/api/stroke":
+            if trace_layers is None:
+                return self._json(503, {"error": "stroke engine unavailable"})
+            try:
+                w = int(body.get("w") or 0); h = int(body.get("h") or 0)
+                if not (0 < w <= 2000 and 0 < h <= 2000 and w * h <= 3000000):
+                    return self._json(400, {"error": "bad size"})
+                layers = []
+                for lay in (body.get("layers") or [])[:4]:
+                    color = str(lay.get("color") or "#0a1f44")
+                    if not re.fullmatch(r"#[0-9a-fA-F]{6}", color):
+                        color = "#0a1f44"
+                    layers.append((mask_from_b64(str(lay.get("mask") or ""), w, h), color))
+                svg, n = trace_layers(w, h, layers)
+                return self._json(200, {"svg": svg, "paths": n})
+            except Exception:
+                return self._json(400, {"error": "trace failed"})
         if u.path in ("/api/signup", "/api/login"):
             return self._auth(u.path, body)
         if u.path == "/api/auth/google":
