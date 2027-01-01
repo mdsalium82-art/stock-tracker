@@ -909,7 +909,7 @@ def _norm_date(v):
     except Exception:
         return (t or "—"), None
 
-def _normalize_item(it):
+def _normalize_item(it, type_hint=""):
     if not isinstance(it, dict):
         return None
     downloads = _num(_first(it, ["downloads", "downloadCount", "totalDownloads",
@@ -964,8 +964,11 @@ def _normalize_item(it):
     def _is_video_url(u):
         return str(u).split("?")[0].split("#")[0].lower().endswith(
             (".mp4", ".webm", ".mov", ".m4v"))
-    typ = _norm_type(_first(it, ["contentType", "type", "assetType",
-                                  "mediaType", "content_type", "asset_type"], "vector"))
+    _raw_typ = _first(it, ["contentType", "type", "assetType",
+                           "mediaType", "content_type", "asset_type"], "")
+    # Selected type is the hint: an item returned for type=video must not
+    # be dropped/mislabeled just because its type field is missing.
+    typ = _norm_type(_raw_typ) if _raw_typ else (type_hint or "vector")
     preview = _url_of(_first(it, ["previewUrl", "videoUrl", "preview_url",
                                    "mp4Url", "videoPreviewUrl", "video_preview",
                                    "previewVideo", "renditionUrl", "previews",
@@ -1177,7 +1180,8 @@ def apify_search(q, typ, sort="relevance", ai="all", needed=PER_PAGE,
             wrap_total = _total_from_obj(items, allow_count=True)
             items = items.get("items") or items.get("results") or items.get("data") or []
         total, asset_items = _split_total(items if isinstance(items, list) else [])
-        return ([x for x in (_normalize_item(it) for it in asset_items) if x],
+        _hint = typ if typ and typ != "all" else ""
+        return ([x for x in (_normalize_item(it, _hint) for it in asset_items) if x],
                 max(total, wrap_total))
     out, total = run(APIFY_ACTOR_ID, _apify_payload(q, typ, sort, needed, contributor, asset))
     if contributor and not out:
@@ -1232,7 +1236,11 @@ def rapidapi_search(q, typ, sort="relevance", ai="all", needed=PER_PAGE, contrib
         elif ai == "exclude":
             params["ai"] = "exclude"
         # ai=all: omit param = include both (ai=all is HTTP 400)
-        if typ and typ != "all":
+        # RapidAPI allowed types (live HTTP 400 lists them):
+        # photo, illustration, vector, video, template, 3d.
+        # Selected type -> only that type's data.
+        if typ in ("photo", "illustration", "vector", "video",
+                   "template", "3d"):
             params["type"] = typ
         _rsort = {"most_downloaded": "downloads", "newest": "newest",
                   "featured": "popularity", "undiscovered": "undiscovered"}
@@ -1268,7 +1276,8 @@ def rapidapi_search(q, typ, sort="relevance", ai="all", needed=PER_PAGE, contrib
             if isinstance(_one, dict) and (_one.get("id") or _one.get("title")):
                 items = [_one]
         total = max(total, _num((data.get("pagination") or {}).get("total")), _num(data.get("count")), _num(data.get("total")))
-        out += [x for x in (_normalize_item(it) for it in items) if x]
+        _hint = typ if typ and typ != "all" and not asset else ""
+        out += [x for x in (_normalize_item(it, _hint) for it in items) if x]
         if len(items) < 100:
             break
     result = _filter_sort(out, "", "all" if asset else typ,
@@ -1300,6 +1309,13 @@ def search(q, typ, sort="relevance", ai="all", page=1, contributor="", asset="")
             results, total = rapidapi_search(q, typ, sort, ai,
                                              needed=page * PER_PAGE,
                                              contributor=contributor, asset=asset)
+            if not results and q and not contributor and not asset:
+                # Transient 0 seen live (video search, 2027-01-01):
+                # same query returned results moments later. Retry once
+                # before falling back to Apify/sample (which showed 0).
+                time.sleep(1)
+                results, total = rapidapi_search(q, typ, sort, ai,
+                                                 needed=page * PER_PAGE)
             if results:
                 return results, "live", None, total
         except Exception as e:
@@ -1315,13 +1331,15 @@ def search(q, typ, sort="relevance", ai="all", page=1, contributor="", asset="")
                                           contributor=contributor, asset=asset)
             return results, "live", None, total
         except Exception as e:  # fall back, but say so — never fake live
-            err = f"Live data error: {rapid_err} | {e}" if rapid_err else f"Live data error: {e}"
+            print(f"Apify search failed: {e}", flush=True)  # Render logs
+            err = ("Live data এখন আসেনি — একটু পরে আবার Search চাপুন। "
+                   "(Live data unavailable, please search again.)")
             # Asset/contributor lookup must never show sample designs
             # (emoji cards) as if they were that image/portfolio;
             # empty + error is honest.
             return ([] if (asset or contributor) else fallback()), "sample", err, 0
     if asset or contributor:  # never sample cards for ID lookups
-        return [], "sample", (f"Live data error: {rapid_err}"
+        return [], "sample", ("Live data এখন আসেনি — একটু পরে আবার চেষ্টা করুন।"
                               if rapid_err else None), 0
     return fallback(), "sample", None, 0
 
@@ -2595,7 +2613,7 @@ async function run(countUsage,keepPage,override){
  $('nextPage').disabled=!hasNext;
  const b=$('badge');
  if(d.source==='live'){b.style.display='none';}
- else{b.style.display='inline-block';b.textContent='Sample data — live data coming soon'+(d.error?' ('+d.error+')':'');b.classList.remove('live');}
+ else{b.style.display='inline-block';b.textContent=d.error?d.error:'Sample data — live data coming soon';b.classList.remove('live');}
  $('count').innerHTML=(lastTotal&&lastTotal>d.results.length
    ?'Total '+fmt(lastTotal)+' results · '+fmt(d.results.length)+' shown'
    :fmt(d.results.length)+' shown')+' · Page '+page+' in <b>'+secs+'s</b>';
@@ -2681,7 +2699,7 @@ function renderCards(){
    ?'<div class="empty"><h3>এই ID-র ছবি পাওয়া যায়নি</h3><p>Asset ID '+esc(currentMode.asset)+' — ID ঠিক আছে কিনা দেখুন, অথবা Adobe asset link paste করুন। আবার Search চাপুন।</p></div>'
    :(currentMode.contributor
    ?'<div class="empty"><h3>এই contributor-এর ছবি পাওয়া যায়নি</h3><p>Contributor ID '+esc(currentMode.contributor)+' — এটা যদি <b>ছবির ID</b> হয়, তাহলে Search by Image box-এ দিয়ে <b>🎯 Track</b> চাপুন।</p></div>'
-   :'<div class="empty"><h3>No results found</h3><p>Try another keyword, e.g. “wedding”, “dental”, “solar”, or clear the AI / content-type filters.</p></div>'));
+   :'<div class="empty"><h3>কিছু পাওয়া যায়নি</h3><p>এই keyword-এ '+(type!=='all'?esc(type)+' ':'')+'data নেই। বানান ঠিক করে আবার Search চাপুন, বা Content Type বদলে দেখুন।</p></div>'));
  bindVideos();
 }
 function bindVideos(){
