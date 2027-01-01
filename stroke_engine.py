@@ -1208,3 +1208,171 @@ def _assign_regions(pts, skel, seg_of, w, h):
                 label[q] = label[p]
                 dq.append(q)
     return label
+
+
+def _clean_ink(w, h, pts):
+    """Drop tiny noise and long hairline border artefacts."""
+    seen = set()
+    keep = set()
+    for p0 in pts:
+        if p0 in seen:
+            continue
+        stack, pixels = [p0], []
+        seen.add(p0)
+        minx = maxx = p0 % w; miny = maxy = p0 // w
+        while stack:
+            q = stack.pop(); pixels.append(q)
+            qy, qx = divmod(q, w)
+            minx = min(minx, qx); maxx = max(maxx, qx)
+            miny = min(miny, qy); maxy = max(maxy, qy)
+            for dy, dx in DIRS:
+                ny, nx = qy + dy, qx + dx
+                if 0 <= nx < w and 0 <= ny < h:
+                    r = ny * w + nx
+                    if r in pts and r not in seen:
+                        seen.add(r); stack.append(r)
+        bw, bh = maxx - minx + 1, maxy - miny + 1
+        if len(pixels) < 8:
+            continue
+        if (bh <= 2 and bw > 0.5 * w) or (bw <= 2 and bh > 0.5 * h):
+            continue  # screenshot border / separator line
+        keep.update(pixels)
+    return keep
+
+
+def _xy_boxes(w, pts, min_band):
+    """Recursive whitespace (XY) cut: separate designs on an artboard.
+
+    A cut is a fully empty row/column band at least min_band wide that
+    spans the current region, so parts inside one design (chart bars,
+    pie slice) stay together while grid neighbours split apart.
+    Returns [(x0, y0, x1, y1, ink_count)] tight boxes.
+    """
+    out = []
+
+    def rec(sub, depth):
+        if not sub:
+            return
+        xs = [p % w for p in sub]; ys = [p // w for p in sub]
+        x0, x1, y0, y1 = min(xs), max(xs), min(ys), max(ys)
+        if depth > 14 or len(sub) < 50:
+            out.append((x0, y0, x1, y1, len(sub)))
+            return
+        rows = {}
+        cols = {}
+        for x, y in zip(xs, ys):
+            rows[y] = rows.get(y, 0) + 1
+            cols[x] = cols.get(x, 0) + 1
+
+        def widest(counts, lo, hi):
+            best = None
+            s = None
+            for i in range(lo, hi + 2):
+                if i <= hi and counts.get(i, 0) == 0:
+                    if s is None:
+                        s = i
+                else:
+                    if s is not None and i - s >= min_band and s > lo and i - 1 < hi:
+                        if best is None or i - s > best[1] - best[0] + 1:
+                            best = (s, i - 1)
+                    s = None
+            return best
+
+        rb = widest(rows, y0, y1)
+        cb = widest(cols, x0, x1)
+        if rb is None and cb is None:
+            out.append((x0, y0, x1, y1, len(sub)))
+            return
+        # cut at the widest empty band (rows win ties: grid rows first)
+        if cb is None or (rb is not None
+                          and rb[1] - rb[0] >= cb[1] - cb[0]):
+            a = [p for p in sub if p // w < rb[0]]
+            b = [p for p in sub if p // w > rb[1]]
+        else:
+            a = [p for p in sub if p % w < cb[0]]
+            b = [p for p in sub if p % w > cb[1]]
+        if not a or not b:
+            out.append((x0, y0, x1, y1, len(sub)))
+            return
+        rec(a, depth + 1)
+        rec(b, depth + 1)
+
+    rec(sorted(pts), 0)
+    return out
+
+
+def split_designs(w, h, layers, max_designs=40):
+    """Split an artboard into separate designs, recreate each cleanly.
+
+    Each separated design is cropped and run through trace_layers on
+    its own, so the basic-shape library / hybrid stroke-fill logic
+    rebuilds it as clean geometry (perfect circles, straight edges,
+    sharp corners) instead of a pixel-for-pixel wobbly trace of the
+    whole sheet. Returns (designs, dropped) where designs is a list
+    of dicts {x, y, w, h, svg, paths} in reading order and dropped
+    counts text-label/noise boxes and any over-cap designs.
+    """
+    union = set()
+    for pts, _color in layers:
+        union |= pts
+    union = _clean_ink(w, h, union)
+    if len(union) < 20:
+        return [], 0
+    min_band = max(4, round(0.004 * max(w, h)))
+    boxes = [b for b in _xy_boxes(w, union, min_band) if b[4] >= 50]
+    if not boxes:
+        boxes = [(0, 0, w - 1, h - 1, len(union))]
+    dropped = 0
+    # Drop text labels: much shorter than the real designs around them
+    # (e.g. SQUARE/CIRCLE captions under a shape sheet). A lone small
+    # design is never dropped: only when many boxes and it is tiny
+    # next to the taller half.
+    if len(boxes) >= 8:
+        heights = sorted(b[3] - b[1] + 1 for b in boxes)
+        tall = heights[len(heights) // 2:]
+        med_tall = tall[len(tall) // 2]
+        kept = []
+        for b in boxes:
+            bh = b[3] - b[1] + 1
+            if bh < 0.16 * med_tall and bh < 0.03 * h:
+                dropped += 1
+            else:
+                kept.append(b)
+        if kept:
+            boxes = kept
+    if len(boxes) > max_designs:
+        dropped += len(boxes) - max_designs
+        boxes = sorted(boxes, key=lambda b: -b[4])[:max_designs]
+    # reading order: group into rows by vertical overlap, left to right
+    boxes.sort(key=lambda b: (b[1], b[0]))
+    rows = []
+    for b in boxes:
+        for row in rows:
+            ry0 = min(x[1] for x in row); ry1 = max(x[3] for x in row)
+            if b[1] <= ry1 and b[3] >= ry0:
+                row.append(b)
+                break
+        else:
+            rows.append([b])
+    ordered = []
+    for row in rows:
+        ordered.extend(sorted(row, key=lambda b: b[0]))
+    pad = 12
+    designs = []
+    for x0, y0, x1, y1, _ink in ordered:
+        cx0 = max(0, x0 - pad); cy0 = max(0, y0 - pad)
+        cx1 = min(w - 1, x1 + pad); cy1 = min(h - 1, y1 + pad)
+        cw, ch = cx1 - cx0 + 1, cy1 - cy0 + 1
+        crop = []
+        for pts, color in layers:
+            sub = set()
+            for p in pts:
+                py, px = divmod(p, w)
+                if cx0 <= px <= cx1 and cy0 <= py <= cy1:
+                    sub.add((py - cy0) * cw + (px - cx0))
+            crop.append((_clean_ink(cw, ch, sub), color))
+        svg, n = trace_layers(cw, ch, crop)
+        if n:
+            designs.append({"x": x0, "y": y0, "w": x1 - x0 + 1,
+                            "h": y1 - y0 + 1, "svg": svg, "paths": n})
+    return designs, dropped

@@ -9,9 +9,9 @@ from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 try:
-    from stroke_engine import mask_from_b64, trace_layers
+    from stroke_engine import mask_from_b64, trace_layers, split_designs
 except Exception:  # stroke tool optional; tracker must keep running
-    mask_from_b64 = trace_layers = None
+    mask_from_b64 = trace_layers = split_designs = None
 
 PORT = int(os.environ.get("PORT", "8000"))
 APIFY_TOKEN = os.environ.get("APIFY_TOKEN", "").strip()
@@ -2918,7 +2918,204 @@ footer{{text-align:center;color:#43597a;font-size:13px;padding:0 20px 30px}}
 <a href="/privacy">Privacy Policy</a> · <a href="/terms">Terms of Service</a></footer>
 </body></html>"""
 
-STROKE_PAGE = '<!doctype html><html lang="bn"><head><meta charset="utf-8">\n<meta name="viewport" content="width=device-width,initial-scale=1">\n<title>Stroke Vector — Image to Editable Stroke SVG</title>\n<style>\nbody{font-family:system-ui,sans-serif;background:#f4f6fb;color:#0b1e3a;margin:0}\nmain{max-width:1100px;margin:0 auto;padding:20px 14px 40px}\na{color:#ff5a00;font-weight:700;text-decoration:none}\n.drop{border:2px dashed #b9c8e2;border-radius:16px;background:#fff;padding:44px 16px;text-align:center;cursor:pointer}\n.drop.over{border-color:#ff5a00}\n.grid{display:grid;grid-template-columns:1fr 1fr;gap:16px;margin-top:16px}\n@media(max-width:720px){.grid{grid-template-columns:1fr}}\n.stage{background:#fff;border:1px solid #dbe3f0;border-radius:14px;padding:10px;min-height:220px;display:grid;place-items:center}\n.stage img,.stage svg{max-width:100%;height:auto}\nbutton{background:#071a3d;color:#fff;border:0;border-radius:999px;padding:12px 22px;font-weight:700;cursor:pointer}\nbutton:disabled{opacity:.45}\n.note{color:#43597a;font-size:14px}\nfigure{scroll-margin-top:12px;margin:0;position:relative}\n#pencil{position:absolute;width:38px;height:38px;display:none;pointer-events:none;z-index:5;filter:drop-shadow(1px 2px 2px rgba(0,0,0,.35))}\n.spin{width:44px;height:44px;border:5px solid #dbe3f0;border-top-color:#ff5a00;border-radius:50%;animation:sp .9s linear infinite;margin:0 auto 12px}\n@keyframes sp{to{transform:rotate(360deg)}}\n.waitbar{width:min(320px,80%);height:10px;background:#dbe3f0;border-radius:99px;overflow:hidden;margin:12px auto}\n.waitbar i{display:block;height:100%;width:40%;background:#ff5a00;border-radius:99px;animation:wb 1.2s ease-in-out infinite alternate}\n@keyframes wb{from{transform:translateX(-60%)}to{transform:translateX(210%)}}\n#progwrap{height:10px;background:#dbe3f0;border-radius:99px;overflow:hidden;margin-top:12px;display:none}\n#prog{height:100%;width:0;background:#ff5a00;border-radius:99px;transition:width .15s}\n</style></head><body><main>\n<p><a href="/">← Stock Tracker</a></p>\n<h1>Stroke Vector</h1>\n<p class="note">লাইন আইকন বা filled আইকন — দুই ধরনের ছবিই দিন। Tool নিজে বুঝে নেবে কোনটা stroke, কোনটা fill: পাতলা লাইন editable stroke হবে (Illustrator-এ width/রঙ বদলানো যাবে), মোটা filled অংশ exact fill থাকবে।</p>\n<div class="drop" id="drop"><b>ছবি বাছুন</b><br><span class="note">JPG, PNG বা WebP</span></div>\n<input type="file" id="file" accept="image/*" hidden>\n<div class="grid">\n <figure><figcaption>আসল ছবি</figcaption><div class="stage"><img id="orig" alt=""></div></figure>\n <figure id="outfig"><figcaption>Stroke SVG</figcaption><div class="stage" id="out"><span class="note">এখানে আসবে</span></div><div id="pencil"><svg viewBox="0 0 40 40"><polygon points="6,30 26,8 33,15 13,36" fill="#ffb400" stroke="#b97a00"/><polygon points="6,30 13,36 2,39" fill="#f2d5a0" stroke="#b97a00"/><polygon points="5,35 8,38 2,39" fill="#222"/><rect x="25" y="6" width="9" height="7" transform="rotate(45 29 10)" fill="#ff8fa3" stroke="#b97a00"/></svg></div></figure>\n</div>\n<div id="progwrap"><div id="prog"></div></div>\n<p><button id="dl" disabled>SVG ডাউনলোড</button> <button id="replay" disabled style="background:#ff5a00;font-size:16px">▶ আবার দেখুন</button> <span class="note" id="msg"></span></p>\n<script>\nconst drop=document.getElementById(\'drop\'),file=document.getElementById(\'file\'),\nout=document.getElementById(\'out\'),dl=document.getElementById(\'dl\'),replay=document.getElementById(\'replay\'),msg=document.getElementById(\'msg\'),outfig=document.getElementById(\'outfig\'),progwrap=document.getElementById(\'progwrap\'),prog=document.getElementById(\'prog\'),pencil=document.getElementById(\'pencil\');\nlet svg=\'\',name=\'stroke-vector\',finalMsg=\'\',animToken=0,waitTimer=null;\nfunction showWait(){const t0=Date.now();outfig.scrollIntoView({behavior:\'smooth\',block:\'start\'});\n out.innerHTML=\'<div style="text-align:center;padding:24px 8px"><div class="spin"></div><b style="font-size:18px">Trace হচ্ছে…</b><div class="waitbar"><i></i></div><span class="note" id="waitsec">0 সেকেন্ড — বড় ছবিতে ১-২ মিনিট লাগতে পারে, অপেক্ষা করুন</span></div>\';\n msg.textContent=\'Python engine trace করছে…\';progwrap.style.display=\'none\';\n clearInterval(waitTimer);waitTimer=setInterval(()=>{const el=document.getElementById(\'waitsec\');if(el)el.textContent=Math.round((Date.now()-t0)/1000)+\' সেকেন্ড — বড় ছবিতে ১-২ মিনিট লাগতে পারে, অপেক্ষা করুন\'},1000)}\nfunction stopWait(){clearInterval(waitTimer);waitTimer=null}\ndrop.onclick=()=>file.click();\n[\'dragenter\',\'dragover\'].forEach(n=>drop.addEventListener(n,e=>{e.preventDefault();drop.classList.add(\'over\')}));\n[\'dragleave\',\'drop\'].forEach(n=>drop.addEventListener(n,e=>{e.preventDefault();drop.classList.remove(\'over\')}));\ndrop.addEventListener(\'drop\',e=>{const f=e.dataTransfer.files[0];if(f)load(f)});\nfile.onchange=()=>{if(file.files[0])load(file.files[0]);file.value=\'\'};\nfunction maskB64(mask){let s=\'\';for(let i=0;i<mask.length;i+=8192)s+=String.fromCharCode.apply(null,mask.subarray(i,i+8192));return btoa(s)}\n\nfunction animateTrace(){\n const token=++animToken;\n const paths=[...out.querySelectorAll(\'path\')];\n if(!paths.length||matchMedia(\'(prefers-reduced-motion: reduce)\').matches){pencil.style.display=\'none\';progwrap.style.display=\'none\';msg.textContent=finalMsg;return}\n const items=paths.map(p=>{\n  if(!(\'origStroke\' in p.dataset)){p.dataset.origStroke=p.getAttribute(\'stroke\')||\'\';p.dataset.origWidth=p.getAttribute(\'stroke-width\')||\'\'}\n  p.style.strokeDasharray=\'\';p.style.strokeDashoffset=\'\';p.style.opacity=\'\';\n  const fill=p.getAttribute(\'fill\'),isFill=!!fill&&fill!==\'none\';\n  let len=0,cx=0,cy=0;\n  try{len=p.getTotalLength()}catch(e){}\n  try{const b=p.getBBox();cx=b.x+b.width/2;cy=b.y+b.height/2}catch(e){}\n  return{p,isFill,len,cx,cy,origStroke:p.dataset.origStroke||null,origWidth:p.dataset.origWidth||null,done:false};\n });\n const strokes=items.filter(i=>!i.isFill),fills=items.filter(i=>i.isFill);\n strokes.sort((a,b)=>(Math.round(a.cy/90)-Math.round(b.cy/90))||a.cx-b.cx);\n const totalW=strokes.reduce((s,i)=>s+30+i.len,0)||1;\n let acc=0;\n for(const i of strokes){\n  i.start=acc/totalW;i.end=(acc+30+i.len)/totalW;acc+=30+i.len;\n  if(i.len>0){i.p.style.strokeDasharray=i.len;i.p.style.strokeDashoffset=i.len}\n  else i.p.style.opacity=0;\n }\n fills.forEach(i=>{i.p.style.opacity=0});\n const dur=Math.min(10000,Math.max(6000,5000+paths.length*8));\n progwrap.style.display=\'block\';prog.style.width=\'0%\';\n const t0=performance.now();let lastShown=-1;\n msg.textContent=\'Trace হচ্ছে… 0/\'+paths.length+\' (0%)\';\n function frame(now){\n  if(token!==animToken)return;\n  const t=Math.min(1,(now-t0)/dur);let done=0,active=null,activeK=0;\n  for(const i of strokes){\n   if(t>=i.end){\n    if(!i.done){i.done=true;i.p.style.strokeDashoffset=0;i.p.style.opacity=\'\';\n     if(i.origStroke)i.p.setAttribute(\'stroke\',i.origStroke);else i.p.removeAttribute(\'stroke\');\n     if(i.origWidth)i.p.setAttribute(\'stroke-width\',i.origWidth);else i.p.removeAttribute(\'stroke-width\');}\n    done++;\n   }else if(t>i.start){\n    const k=(t-i.start)/(i.end-i.start);active=i;activeK=k;\n    i.p.setAttribute(\'stroke\',\'#ff5a00\');i.p.setAttribute(\'stroke-width\',Math.max(3,(parseFloat(i.origWidth)||2)*2.2));\n    if(i.len>0)i.p.style.strokeDashoffset=i.len*(1-k);else i.p.style.opacity=k;\n   }\n  }\n  fills.forEach(i=>{i.p.style.opacity=t>=1?\'\':t});\n  if(active&&active.len>0){try{const pt=active.p.getPointAtLength(active.len*activeK);\n   const svgEl=out.querySelector(\'svg\'),r=svgEl.getBoundingClientRect(),fr=outfig.getBoundingClientRect();\n   const vb=svgEl.viewBox.baseVal,sc=r.width/Math.max(vb.width,1);\n   pencil.style.display=\'block\';\n   pencil.style.left=(r.left-fr.left+pt.x*sc-2)+\'px\';\n   pencil.style.top=(r.top-fr.top+pt.y*sc-37)+\'px\';\n   pencil.style.transform=\'rotate(-8deg)\'}catch(e){pencil.style.display=\'none\'}}\n  else pencil.style.display=\'none\';\n  if(t>=1)done+=fills.length;\n  if(done!==lastShown){lastShown=done;\n   msg.textContent=\'Trace হচ্ছে… \'+done+\'/\'+paths.length+\' (\'+Math.round(t*100)+\'%)\';prog.style.width=Math.round(t*100)+\'%\';}\n  if(t<1)requestAnimationFrame(frame);\n  else{\n   strokes.forEach(i=>{i.p.style.strokeDasharray=\'\';i.p.style.strokeDashoffset=\'\';i.p.style.opacity=\'\';\n    if(i.origWidth)i.p.setAttribute(\'stroke-width\',i.origWidth);else i.p.removeAttribute(\'stroke-width\')});\n   prog.style.width=\'100%\';pencil.style.display=\'none\';msg.textContent=finalMsg;\n  }\n }\n requestAnimationFrame(frame);\n}\nasync function load(f){\n animToken++;replay.disabled=true;\n name=(f.name||\'stroke-vector\').replace(/\\.[^.]*$/,\'\')||\'stroke-vector\';\n const url=URL.createObjectURL(f);document.getElementById(\'orig\').src=url;\n const img=new Image();await new Promise((res,rej)=>{img.onload=res;img.onerror=rej;img.src=url});\n const scale=Math.min(1,1600/Math.max(img.naturalWidth,img.naturalHeight));\n const w=Math.max(1,Math.round(img.naturalWidth*scale)),h=Math.max(1,Math.round(img.naturalHeight*scale));\n const c=document.createElement(\'canvas\');c.width=w;c.height=h;\n const ctx=c.getContext(\'2d\',{willReadFrequently:true});ctx.drawImage(img,0,0,w,h);\n const d=ctx.getImageData(0,0,w,h).data;\n const bytes=Math.ceil(w*h/8),dark=new Uint8Array(bytes),accent=new Uint8Array(bytes);\n let dr=0,dg=0,db=0,dn=0,ar=0,ag=0,ab=0,an=0;\n for(let i=0;i<w*h;i++){const r=d[i*4],g=d[i*4+1],b=d[i*4+2],a=d[i*4+3];\n  if(a<40)continue;\n  const lum=.299*r+.587*g+.114*b,sat=Math.max(r,g,b)-Math.min(r,g,b);\n  const isAccent=sat>70&&lum>=90&&!(r>200&&g>200&&b>200);\n  if(isAccent){accent[i>>3]|=1<<(i&7);ar+=r;ag+=g;ab+=b;an++}\n  else if(lum<150){dark[i>>3]|=1<<(i&7);dr+=r;dg+=g;db+=b;dn++}}\n const hex=(r,g,b,n)=>n?\'#\'+[r/n,g/n,b/n].map(v=>Math.round(v).toString(16).padStart(2,\'0\')).join(\'\'):\'#0a1f44\';\n dl.disabled=true;replay.disabled=true;showWait();\n try{\n  const res=await fetch(\'/api/stroke\',{method:\'POST\',headers:{\'Content-Type\':\'application/json\'},\n   body:JSON.stringify({w,h,layers:[{mask:maskB64(dark),color:hex(dr,dg,db,dn)},{mask:maskB64(accent),color:hex(ar,ag,ab,an)}]})});\n  const j=await res.json();if(!res.ok||!j.svg)throw new Error(j.error||\'failed\');\n  stopWait();svg=j.svg;out.innerHTML=svg;dl.disabled=false;replay.disabled=false;\n  outfig.scrollIntoView({behavior:\'smooth\',block:\'start\'});\n  finalMsg=j.paths+\'টা path তৈরি — পাতলা লাইন editable stroke, filled অংশ exact fill।\';\n  msg.textContent=\'Trace হয়ে গেছে — এখন আঁকা দেখুন 👇\';setTimeout(animateTrace,700);\n }catch(e){stopWait();out.innerHTML=\'<span class="note">Trace করা গেল না</span>\';msg.textContent=\'Trace করা গেল না — আরেকটা ছবি দিয়ে দেখুন।\'}\n}\nreplay.onclick=()=>{outfig.scrollIntoView({behavior:\'smooth\',block:\'start\'});setTimeout(animateTrace,500)};\ndl.onclick=()=>{const a=document.createElement(\'a\');\n a.href=URL.createObjectURL(new Blob([\'<?xml version="1.0" encoding="UTF-8"?>\\n\'+svg],{type:\'image/svg+xml\'}));\n a.download=name+\'-stroke.svg\';a.click();setTimeout(()=>URL.revokeObjectURL(a.href),4000)};\n</script></main></body></html>\n'
+STROKE_PAGE = r"""<!doctype html><html lang="bn"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Stroke Vector — Image to Editable Stroke SVG</title>
+<style>
+body{font-family:system-ui,sans-serif;background:#f4f6fb;color:#0b1e3a;margin:0}
+main{max-width:1100px;margin:0 auto;padding:20px 14px 40px}
+a{color:#ff5a00;font-weight:700;text-decoration:none}
+.drop{border:2px dashed #b9c8e2;border-radius:16px;background:#fff;padding:44px 16px;text-align:center;cursor:pointer}
+.drop.over{border-color:#ff5a00}
+.stage{background:#fff;border:1px solid #dbe3f0;border-radius:14px;padding:10px;min-height:160px;display:grid;place-items:center;margin-top:16px}
+.stage img{max-width:100%;height:auto;max-height:420px}
+button{background:#071a3d;color:#fff;border:0;border-radius:999px;padding:12px 22px;font-weight:700;cursor:pointer}
+button:disabled{opacity:.45}
+.note{color:#43597a;font-size:14px}
+#cards{display:grid;grid-template-columns:repeat(auto-fill,minmax(240px,1fr));gap:16px;margin-top:16px}
+.card{background:#fff;border:1px solid #dbe3f0;border-radius:14px;padding:12px;position:relative;scroll-margin-top:12px}
+.card h3{margin:0 0 8px;font-size:16px}
+.card .view{min-height:180px;display:grid;place-items:center}
+.card svg{max-width:100%;height:auto;max-height:300px}
+.card button{padding:9px 16px;margin-top:10px}
+.pencil{position:absolute;width:38px;height:38px;display:none;pointer-events:none;z-index:5;filter:drop-shadow(1px 2px 2px rgba(0,0,0,.35))}
+.spin{width:44px;height:44px;border:5px solid #dbe3f0;border-top-color:#ff5a00;border-radius:50%;animation:sp .9s linear infinite;margin:0 auto 12px}
+@keyframes sp{to{transform:rotate(360deg)}}
+.waitbar{width:min(320px,80%);height:10px;background:#dbe3f0;border-radius:99px;overflow:hidden;margin:12px auto}
+.waitbar i{display:block;height:100%;width:40%;background:#ff5a00;border-radius:99px;animation:wb 1.2s ease-in-out infinite alternate}
+@keyframes wb{from{transform:translateX(-60%)}to{transform:translateX(210%)}}
+#progwrap{height:10px;background:#dbe3f0;border-radius:99px;overflow:hidden;margin-top:12px;display:none}
+#prog{height:100%;width:0;background:#ff5a00;border-radius:99px;transition:width .15s}
+</style></head><body><main>
+<p><a href="/">← Stock Tracker</a></p>
+<h1>Stroke Vector</h1>
+<p class="note">একটা artboard-এ অনেক design থাকলেও দিন — tool প্রতিটা design আলাদা করে, trace না করে basic shape দিয়ে পরিষ্কার করে নতুন করে বানাবে। পাতলা লাইন editable stroke (Illustrator-এ width/রঙ বদলানো যাবে), মোটা filled অংশ exact fill।</p>
+<div class="drop" id="drop"><b>ছবি বাছুন</b><br><span class="note">JPG, PNG বা WebP</span></div>
+<input type="file" id="file" accept="image/*" hidden>
+<div class="stage" id="origwrap" style="display:none"><img id="orig" alt=""></div>
+<div id="wait"></div>
+<div id="progwrap"><div id="prog"></div></div>
+<p><button id="dlall" disabled>সবগুলো ZIP ডাউনলোড</button> <button id="replay" disabled style="background:#ff5a00;font-size:16px">▶ আবার দেখুন</button> <span class="note" id="msg"></span></p>
+<div id="cards"></div>
+<script>
+const drop=document.getElementById('drop'),file=document.getElementById('file'),
+cards=document.getElementById('cards'),dlall=document.getElementById('dlall'),
+replay=document.getElementById('replay'),msg=document.getElementById('msg'),
+progwrap=document.getElementById('progwrap'),prog=document.getElementById('prog'),
+wait=document.getElementById('wait');
+let designs=[],name='stroke-vector',finalMsg='',animToken=0,waitTimer=null;
+const PENCIL='<svg viewBox="0 0 40 40"><polygon points="6,30 26,8 33,15 13,36" fill="#ffb400" stroke="#b97a00"/><polygon points="6,30 13,36 2,39" fill="#f2d5a0" stroke="#b97a00"/><polygon points="5,35 8,38 2,39" fill="#222"/><rect x="25" y="6" width="9" height="7" transform="rotate(45 29 10)" fill="#ff8fa3" stroke="#b97a00"/></svg>';
+function showWait(){const t0=Date.now();
+ wait.innerHTML='<div class="stage"><div style="text-align:center;padding:24px 8px"><div class="spin"></div><b style="font-size:18px">Design আলাদা করে বানানো হচ্ছে…</b><div class="waitbar"><i></i></div><span class="note" id="waitsec">0 সেকেন্ড — বড় ছবিতে ১-২ মিনিট লাগতে পারে, অপেক্ষা করুন</span></div></div>';
+ msg.textContent='Python engine কাজ করছে…';progwrap.style.display='none';
+ clearInterval(waitTimer);waitTimer=setInterval(()=>{const el=document.getElementById('waitsec');if(el)el.textContent=Math.round((Date.now()-t0)/1000)+' সেকেন্ড — বড় ছবিতে ১-২ মিনিট লাগতে পারে, অপেক্ষা করুন'},1000)}
+function stopWait(){clearInterval(waitTimer);waitTimer=null;wait.innerHTML=''}
+drop.onclick=()=>file.click();
+['dragenter','dragover'].forEach(n=>drop.addEventListener(n,e=>{e.preventDefault();drop.classList.add('over')}));
+['dragleave','drop'].forEach(n=>drop.addEventListener(n,e=>{e.preventDefault();drop.classList.remove('over')}));
+drop.addEventListener('drop',e=>{const f=e.dataTransfer.files[0];if(f)load(f)});
+file.onchange=()=>{if(file.files[0])load(file.files[0]);file.value=''};
+function maskB64(mask){let s='';for(let i=0;i<mask.length;i+=8192)s+=String.fromCharCode.apply(null,mask.subarray(i,i+8192));return btoa(s)}
+function saveBlob(blob,filename){const a=document.createElement('a');
+ a.href=URL.createObjectURL(blob);a.download=filename;a.click();
+ setTimeout(()=>URL.revokeObjectURL(a.href),4000)}
+function svgBlob(svg){return new Blob(['<?xml version="1.0" encoding="UTF-8"?>\n'+svg],{type:'image/svg+xml'})}
+function renderCards(){
+ cards.innerHTML='';
+ designs.forEach((d,i)=>{
+  const card=document.createElement('div');card.className='card';
+  card.innerHTML='<h3>Design '+(i+1)+'</h3><div class="view">'+d.svg+'</div>'+
+   '<div class="pencil">'+PENCIL+'</div>'+
+   '<button>SVG ডাউনলোড</button> <span class="note">'+d.paths+'টা path</span>';
+  card.querySelector('button').onclick=()=>saveBlob(svgBlob(d.svg),name+'-design-'+(i+1)+'.svg');
+  cards.appendChild(card);
+ });
+}
+function animateCard(card,token,dur){
+ return new Promise(resolve=>{
+  const paths=[...card.querySelectorAll('.view path')];
+  const pencil=card.querySelector('.pencil');
+  if(!paths.length||matchMedia('(prefers-reduced-motion: reduce)').matches){resolve();return}
+  const items=paths.map(p=>{
+   if(!('origStroke' in p.dataset)){p.dataset.origStroke=p.getAttribute('stroke')||'';p.dataset.origWidth=p.getAttribute('stroke-width')||''}
+   p.style.strokeDasharray='';p.style.strokeDashoffset='';p.style.opacity='';
+   const fill=p.getAttribute('fill'),isFill=!!fill&&fill!=='none';
+   let len=0;try{len=p.getTotalLength()}catch(e){}
+   return{p,isFill,len,origStroke:p.dataset.origStroke||null,origWidth:p.dataset.origWidth||null,done:false};
+  });
+  const strokes=items.filter(i=>!i.isFill),fills=items.filter(i=>i.isFill);
+  const totalW=strokes.reduce((s,i)=>s+30+i.len,0)||1;let acc=0;
+  for(const i of strokes){i.start=acc/totalW;i.end=(acc+30+i.len)/totalW;acc+=30+i.len;
+   if(i.len>0){i.p.style.strokeDasharray=i.len;i.p.style.strokeDashoffset=i.len}else i.p.style.opacity=0}
+  fills.forEach(i=>{i.p.style.opacity=0});
+  const t0=performance.now();
+  function frame(now){
+   if(token!==animToken){pencil.style.display='none';resolve();return}
+   const t=Math.min(1,(now-t0)/dur);let active=null,activeK=0;
+   for(const i of strokes){
+    if(t>=i.end){if(!i.done){i.done=true;i.p.style.strokeDashoffset=0;i.p.style.opacity='';
+      if(i.origStroke)i.p.setAttribute('stroke',i.origStroke);else i.p.removeAttribute('stroke');
+      if(i.origWidth)i.p.setAttribute('stroke-width',i.origWidth);else i.p.removeAttribute('stroke-width')}}
+    else if(t>i.start){const k=(t-i.start)/(i.end-i.start);active=i;activeK=k;
+     i.p.setAttribute('stroke','#ff5a00');i.p.setAttribute('stroke-width',Math.max(3,(parseFloat(i.origWidth)||2)*2.2));
+     if(i.len>0)i.p.style.strokeDashoffset=i.len*(1-k);else i.p.style.opacity=k}
+   }
+   fills.forEach(i=>{i.p.style.opacity=t>=1?'':t});
+   if(active&&active.len>0){try{const pt=active.p.getPointAtLength(active.len*activeK);
+    const svgEl=card.querySelector('.view svg'),r=svgEl.getBoundingClientRect(),fr=card.getBoundingClientRect();
+    const vb=svgEl.viewBox.baseVal,sc=r.width/Math.max(vb.width,1);
+    pencil.style.display='block';
+    pencil.style.left=(r.left-fr.left+pt.x*sc-2)+'px';
+    pencil.style.top=(r.top-fr.top+pt.y*sc-37)+'px';
+    pencil.style.transform='rotate(-8deg)'}catch(e){pencil.style.display='none'}}
+   else pencil.style.display='none';
+   if(t<1)requestAnimationFrame(frame);
+   else{strokes.forEach(i=>{i.p.style.strokeDasharray='';i.p.style.strokeDashoffset='';i.p.style.opacity='';
+     if(i.origWidth)i.p.setAttribute('stroke-width',i.origWidth);else i.p.removeAttribute('stroke-width')});
+    pencil.style.display='none';resolve()}
+  }
+  requestAnimationFrame(frame);
+ });
+}
+async function animateAll(){
+ const token=++animToken;
+ const list=[...cards.querySelectorAll('.card')];
+ if(!list.length)return;
+ progwrap.style.display='block';prog.style.width='0%';
+ const per=Math.max(900,Math.min(5000,9000/Math.max(list.length,1)));
+ for(let i=0;i<list.length;i++){
+  if(token!==animToken)return;
+  msg.textContent='আঁকা হচ্ছে… Design '+(i+1)+'/'+list.length;
+  list[i].scrollIntoView({behavior:'smooth',block:'center'});
+  await new Promise(r=>setTimeout(r,250));
+  await animateCard(list[i],token,per);
+  prog.style.width=Math.round((i+1)/list.length*100)+'%';
+ }
+ if(token===animToken){msg.textContent=finalMsg}
+}
+async function load(f){
+ animToken++;replay.disabled=true;dlall.disabled=true;cards.innerHTML='';
+ name=(f.name||'stroke-vector').replace(/\.[^.]*$/,'')||'stroke-vector';
+ const url=URL.createObjectURL(f);
+ document.getElementById('orig').src=url;
+ document.getElementById('origwrap').style.display='grid';
+ const img=new Image();await new Promise((res,rej)=>{img.onload=res;img.onerror=rej;img.src=url});
+ const scale=Math.min(1,1600/Math.max(img.naturalWidth,img.naturalHeight));
+ const w=Math.max(1,Math.round(img.naturalWidth*scale)),h=Math.max(1,Math.round(img.naturalHeight*scale));
+ const c=document.createElement('canvas');c.width=w;c.height=h;
+ const ctx=c.getContext('2d',{willReadFrequently:true});ctx.drawImage(img,0,0,w,h);
+ const d=ctx.getImageData(0,0,w,h).data;
+ const bytes=Math.ceil(w*h/8),dark=new Uint8Array(bytes),accent=new Uint8Array(bytes);
+ let dr=0,dg=0,db=0,dn=0,ar=0,ag=0,ab=0,an=0;
+ for(let i=0;i<w*h;i++){const r=d[i*4],g=d[i*4+1],b=d[i*4+2],a=d[i*4+3];
+  if(a<40)continue;
+  const lum=.299*r+.587*g+.114*b,sat=Math.max(r,g,b)-Math.min(r,g,b);
+  const isAccent=sat>70&&lum>=90&&!(r>200&&g>200&&b>200);
+  if(isAccent){accent[i>>3]|=1<<(i&7);ar+=r;ag+=g;ab+=b;an++}
+  else if(lum<150){dark[i>>3]|=1<<(i&7);dr+=r;dg+=g;db+=b;dn++}}
+ const hex=(r,g,b,n)=>n?'#'+[r/n,g/n,b/n].map(v=>Math.round(v).toString(16).padStart(2,'0')).join(''):'#0a1f44';
+ showWait();
+ try{
+  const res=await fetch('/api/stroke',{method:'POST',headers:{'Content-Type':'application/json'},
+   body:JSON.stringify({w,h,layers:[{mask:maskB64(dark),color:hex(dr,dg,db,dn)},{mask:maskB64(accent),color:hex(ar,ag,ab,an)}]})});
+  const j=await res.json();if(!res.ok||!j.designs||!j.designs.length)throw new Error(j.error||'failed');
+  stopWait();designs=j.designs;renderCards();
+  dlall.disabled=false;replay.disabled=false;
+  finalMsg=designs.length+'টা design আলাদা করে তৈরি — প্রতিটা আলাদা SVG ডাউনলোড করা যাবে।';
+  msg.textContent='হয়ে গেছে — এখন pencil দিয়ে আঁকা দেখুন 👇';
+  setTimeout(animateAll,500);
+ }catch(e){stopWait();msg.textContent='বানানো গেল না — আরেকটা ছবি দিয়ে দেখুন।'}
+}
+replay.onclick=()=>animateAll();
+// minimal stored-ZIP writer for download-all
+const CRC=(()=>{const t=[];for(let n=0;n<256;n++){let c=n;for(let k=0;k<8;k++)c=c&1?0xEDB88320^(c>>>1):c>>>1;t[n]=c>>>0}
+ return b=>{let c=0xFFFFFFFF;for(let i=0;i<b.length;i++)c=t[(c^b[i])&255]^(c>>>8);return (c^0xFFFFFFFF)>>>0}})();
+dlall.onclick=()=>{
+ const enc=new TextEncoder(),chunks=[],central=[];let offset=0;
+ designs.forEach((d,i)=>{
+  const fn=enc.encode(name+'-design-'+(i+1)+'.svg');
+  const data=enc.encode('<?xml version="1.0" encoding="UTF-8"?>\n'+d.svg);
+  const crc=CRC(data);
+  const head=new DataView(new ArrayBuffer(30));
+  head.setUint32(0,0x04034b50,true);head.setUint16(4,20,true);
+  head.setUint32(14,crc,true);head.setUint32(18,data.length,true);head.setUint32(22,data.length,true);
+  head.setUint16(26,fn.length,true);
+  chunks.push(new Uint8Array(head.buffer),fn,data);
+  const cen=new DataView(new ArrayBuffer(46));
+  cen.setUint32(0,0x02014b50,true);cen.setUint16(4,20,true);cen.setUint16(6,20,true);
+  cen.setUint32(16,crc,true);cen.setUint32(20,data.length,true);cen.setUint32(24,data.length,true);
+  cen.setUint16(28,fn.length,true);cen.setUint32(42,offset,true);
+  central.push(new Uint8Array(cen.buffer),fn);
+  offset+=30+fn.length+data.length;
+ });
+ let cenSize=0;central.forEach(c=>cenSize+=c.length);
+ const end=new DataView(new ArrayBuffer(22));
+ end.setUint32(0,0x06054b50,true);end.setUint16(8,designs.length,true);end.setUint16(10,designs.length,true);
+ end.setUint32(12,cenSize,true);end.setUint32(16,offset,true);
+ saveBlob(new Blob([...chunks,...central,new Uint8Array(end.buffer)],{type:'application/zip'}),name+'-designs.zip');
+};
+</script></main></body></html>
+"""
 
 PRIVACY = legal_page("Privacy Policy", [
     ("What we collect",
@@ -3255,8 +3452,16 @@ class H(BaseHTTPRequestHandler):
                     if not re.fullmatch(r"#[0-9a-fA-F]{6}", color):
                         color = "#0a1f44"
                     layers.append((mask_from_b64(str(lay.get("mask") or ""), w, h), color))
-                svg, n = trace_layers(w, h, layers)
-                return self._json(200, {"svg": svg, "paths": n})
+                designs, dropped = split_designs(w, h, layers)
+                if not designs:
+                    svg, n = trace_layers(w, h, layers)
+                    designs = [{"x": 0, "y": 0, "w": w, "h": h,
+                                "svg": svg, "paths": n}]
+                return self._json(200, {
+                    "designs": designs, "count": len(designs),
+                    "dropped": dropped,
+                    "svg": designs[0]["svg"],
+                    "paths": sum(d["paths"] for d in designs)})
             except Exception:
                 return self._json(400, {"error": "trace failed"})
         if u.path in ("/api/signup", "/api/login"):
