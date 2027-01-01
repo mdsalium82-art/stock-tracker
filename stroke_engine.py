@@ -185,7 +185,7 @@ def _chaikin(points, passes=2):
             ax, ay = points[i][0] - points[i-1][0], points[i][1] - points[i-1][1]
             bx, by = points[i+1][0] - points[i][0], points[i+1][1] - points[i][1]
             la, lb = math.hypot(ax, ay), math.hypot(bx, by)
-            if la and lb and (ax*bx + ay*by) / (la*lb) < 0.35:
+            if la and lb and (ax*bx + ay*by) / (la*lb) < 0.65:
                 corners.add(i)
         out = [points[0]]
         for i in range(len(points) - 1):
@@ -241,9 +241,42 @@ def _ellipse_d(fit):
             f"A{rx:.1f} {ry:.1f} 0 1 0 {cx-rx:.1f} {cy:.1f}Z")
 
 
+def _corner_indices(pts, cos_max=0.7, win=8):
+    """Sharp-turn points (page-fold corner, square corners): smoothing
+    must not round across them or straight diagonals bow and fold
+    corners melt into blobs."""
+    corners = set()
+    n = len(pts)
+    for i in range(1, n - 1):
+        a = pts[max(0, i - win)]; c = pts[i]; b = pts[min(n - 1, i + win)]
+        ax, ay = c[0] - a[0], c[1] - a[1]
+        bx, by = b[0] - c[0], b[1] - c[1]
+        la, lb = math.hypot(ax, ay), math.hypot(bx, by)
+        if la > 3 and lb > 3 and (ax*bx + ay*by) / (la*lb) < cos_max:
+            corners.add(i)
+    # keep only the sharpest point of each cluster
+    keep = set()
+    for i in sorted(corners):
+        if any(abs(i - j) <= 12 for j in keep):
+            continue
+        keep.add(i)
+    return keep
+
+
 def _smooth_xy(xy, passes=2):
     """Gaussian-ish smoothing of skeleton points (kills pixel wobble),
-    endpoints fixed so lines never break away from junctions."""
+    endpoints fixed so lines never break away from junctions.
+    Sharp corners are split points: each side smooths separately and
+    the corner point itself stays exact, so a page-fold diagonal
+    stays straight and its corner stays sharp."""
+    corners = _corner_indices(xy)
+    if corners:
+        bounds = [0] + sorted(corners) + [len(xy) - 1]
+        out = []
+        for k in range(len(bounds) - 1):
+            piece = _smooth_xy(xy[bounds[k]:bounds[k + 1] + 1], passes)
+            out.extend(piece if not out else piece[1:])
+        return out
     pts = list(xy)
     for _ in range(passes):
         if len(pts) < 5:
@@ -322,7 +355,7 @@ def _smooth_loop(pts, passes=2):
             ax, ay = pts[i][0]-pts[i-1][0], pts[i][1]-pts[i-1][1]
             bx, by = pts[(i+1) % n][0]-pts[i][0], pts[(i+1) % n][1]-pts[i][1]
             la, lb = math.hypot(ax, ay), math.hypot(bx, by)
-            if la and lb and (ax*bx+ay*by)/(la*lb) < 0.15:
+            if la and lb and (ax*bx+ay*by)/(la*lb) < 0.5:
                 corners.add(i)
         out = []
         for i in range(n):
@@ -345,10 +378,62 @@ def _straight(xy):
         return None
     dev=max(abs(dx*(ay-y)-dy*(ax-x))/L for x,y in xy)
     if dev > 1.05:
-        return None
+        # Page-fold diagonal: skeleton bows near the junction with the
+        # top edge (deviation up to ~7% of length) but the intended
+        # shape is one straight diagonal. Snap long, monotonic,
+        # clearly-diagonal segments to the straight endpoint line.
+        ang = abs(math.degrees(math.atan2(dy, dx))) % 90
+        proj = [((x-ax)*dx + (y-ay)*dy) / L for x, y in xy]
+        mono = sum(1 for i in range(1, len(proj))
+                   if proj[i] >= proj[i-1] - 0.5)
+        signed = [(dx*(ay-y) - dy*(ax-x)) / L for x, y in xy]
+        pos = sum(1 for s in signed if s > 1.0)
+        neg = sum(1 for s in signed if s < -1.0)
+        one_side = min(pos, neg) <= 0.05 * len(signed)  # bow, not zigzag
+        if not (L >= 35 and dev <= 0.09 * L and 18 <= ang <= 72
+                and mono >= 0.92 * (len(proj) - 1) and one_side):
+            return None
     if abs(dy) <= 1.5: by=ay
     if abs(dx) <= 1.5: bx=ax
     return [(ax,ay),(bx,by)]
+
+
+def _sharpen_corners(xy):
+    """L-shaped segment (page-fold inner edge: vertical then
+    horizontal) whose skeleton corner is rounded: replace the
+    rounded corner with the intersection of the two straight
+    sides, so the fold corner is sharp like the original.
+    Returns None when the segment is not two straight sides."""
+    corners = sorted(_corner_indices(xy, cos_max=0.7, win=8))
+    if len(corners) != 1:
+        return None
+    i = corners[0]
+    if i < 12 or len(xy) - i < 12:
+        return None
+    left, right = xy[:i + 1], xy[i:]
+    def side_dev(piece, from_start):
+        # fit the straight part away from the rounded corner
+        k = max(8, int(len(piece) * 0.65))
+        fit = piece[:k] if from_start else piece[-k:]
+        (ax, ay), (bx, by) = fit[0], fit[-1]
+        dx, dy = bx - ax, by - ay
+        L = math.hypot(dx, dy)
+        if L < 18:
+            return None
+        dev = max(abs(dx*(ay-y) - dy*(ax-x)) / L for x, y in fit)
+        return (ax, ay, dx / L, dy / L) if dev <= 2.2 else None
+    a = side_dev(left, True); b = side_dev(right, False)
+    if not a or not b:
+        return None
+    # intersect line a with line b
+    den = a[2] * b[3] - a[3] * b[2]
+    if abs(den) < 0.35:
+        return None
+    t = ((b[0] - a[0]) * b[3] - (b[1] - a[1]) * b[2]) / den
+    ix, iy = a[0] + t * a[2], a[1] + t * a[3]
+    if math.hypot(ix - xy[i][0], iy - xy[i][1]) > 14:
+        return None
+    return [xy[0], (ix, iy), xy[-1]]
 
 
 def _loop_area(lp):
@@ -756,7 +841,7 @@ def trace_layers(w, h, layers):
                 stroke_out.append(
                     f'<path stroke-width="{max(1.2, s["w"]):.1f}" d="{arc}"/>')
                 continue
-            xy = _straight(s["xy"]) or _chaikin(
+            xy = _straight(s["xy"]) or _sharpen_corners(s["xy"]) or _chaikin(
                 _rdp(_smooth_xy(s["xy"], 2), 1.3), 2)
             d = "M" + "L".join(f"{x:.1f} {y:.1f}" for x, y in xy)
             if len(xy) == 1:
