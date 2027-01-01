@@ -8,6 +8,7 @@ in Illustrator. The browser only decodes the image and classifies pixels
 into ink masks; all tracing happens here.
 """
 import base64
+import heapq
 import math
 from collections import deque
 
@@ -74,31 +75,40 @@ def zhang_suen(pts, w, h):
 
 
 def distance_map(pts, w, h):
-    """Approx distance to background for each ink pixel (BFS from edge)."""
+    """Distance to background for each ink pixel (chamfer Dijkstra).
+
+    Plain BFS by hop count overestimates: a diagonal hop covers more
+    ground, so first arrival is often via a longer chamfer path and
+    line widths read ~25% too thick (12px document line read 15px,
+    making the page fold look fat). Dijkstra on 1 / 1.4142 weights
+    gives the true chamfer distance.
+    """
     dist = {}
-    dq = deque()
+    heap = []
     for p in pts:
         y, x = divmod(p, w)
-        edge = False
         for dy, dx in DIRS:
             ny, nx = y + dy, x + dx
             if nx < 0 or nx >= w or ny < 0 or ny >= h or (ny * w + nx) not in pts:
-                edge = True
+                dist[p] = 1.0
+                heap.append((1.0, p))
                 break
-        if edge:
-            dist[p] = 1.0
-            dq.append(p)
-    while dq:
-        p = dq.popleft()
+    heapq.heapify(heap)
+    while heap:
+        d, p = heapq.heappop(heap)
+        if d > dist.get(p, 1e18):
+            continue
         y, x = divmod(p, w)
         for dy, dx in DIRS:
             ny, nx = y + dy, x + dx
             if nx < 0 or nx >= w or ny < 0 or ny >= h:
                 continue
             q = ny * w + nx
-            if q in pts and q not in dist:
-                dist[q] = dist[p] + (1.4142 if dy and dx else 1.0)
-                dq.append(q)
+            if q in pts:
+                nd = d + (1.4142 if dy and dx else 1.0)
+                if nd < dist.get(q, 1e18):
+                    dist[q] = nd
+                    heapq.heappush(heap, (nd, q))
     return dist
 
 
@@ -446,6 +456,116 @@ def _poly_d(v):
     return "M" + "L".join(f"{x:.1f} {y:.1f}" for x, y in v) + "Z"
 
 
+def _circle_fit(points):
+    """Kasa algebraic circle fit -> (cx, cy, r) or None."""
+    n = len(points)
+    if n < 12:
+        return None
+    mx = sum(p[0] for p in points) / n
+    my = sum(p[1] for p in points) / n
+    suu = svv = suv = suuu = svvv = suvv = svuu = 0.0
+    for x, y in points:
+        u, v = x - mx, y - my
+        suu += u*u; svv += v*v; suv += u*v
+        suuu += u**3; svvv += v**3; suvv += u*v*v; svuu += v*u*u
+    det = 2 * (suu * svv - suv * suv)
+    if abs(det) < 1e-6:
+        return None
+    uc = (svv * (suuu + suvv) - suv * (svvv + svuu)) / det
+    vc = (suu * (svvv + svuu) - suv * (suuu + suvv)) / det
+    cx, cy = mx + uc, my + vc
+    r = math.sqrt(max(uc*uc + vc*vc + (suu + svv) / n, 0.0))
+    return cx, cy, r
+
+
+def _sector_d(lp, bw, bh, area):
+    """Pie/sector: perfect circle arc + two straight radial cuts.
+
+    Covers the 270-degree pie body (concave centre corner) and the
+    separated quarter slice (convex centre corner) alike: candidate
+    centres are simplified-loop vertices and the bbox centre; arc
+    points must sit on one circle, non-arc points on the two radial
+    edge lines, and sector area must match the contour area. Radial
+    cuts near horizontal/vertical snap to exactly horizontal/vertical
+    (pie-chart quarter cuts), so the white L gap stays clean.
+    """
+    if not (0.72 <= bw / max(bh, 1) <= 1.4) or area <= 0:
+        return None
+    diag = math.hypot(bw, bh)
+    xs = [p[0] for p in lp]; ys = [p[1] for p in lp]
+    x0, x1, y0, y1 = min(xs), max(xs), min(ys), max(ys)
+    simp = _simplify_loop(lp, eps=max(1.6, 0.03 * diag))
+    cands = list(simp) + [((x0 + x1) / 2, (y0 + y1) / 2)]
+    best = None
+    for ccx, ccy in cands:
+        if not (x0 - 0.15*bw <= ccx <= x1 + 0.15*bw
+                and y0 - 0.15*bh <= ccy <= y1 + 0.15*bh):
+            continue
+        dists = [math.hypot(p[0]-ccx, p[1]-ccy) for p in lp]
+        rmax = max(dists)
+        if rmax < 14:
+            continue
+        arc = [p for p, d in zip(lp, dists) if d > 0.90 * rmax]
+        if len(arc) < 0.22 * len(lp) or len(arc) < 16:
+            continue
+        fit = _circle_fit(arc)
+        if not fit:
+            continue
+        cx, cy, r = fit
+        if abs(cx-ccx) > 0.12*rmax or abs(cy-ccy) > 0.12*rmax:
+            continue
+        if not (0.88 * rmax <= r <= 1.05 * rmax):
+            continue
+        errs = sorted(abs(math.hypot(p[0]-cx, p[1]-cy) - r) for p in arc)
+        # p95, not max: radial-edge points near the arc ends are in the
+        # arc set and sit a few px inside the circle
+        if (sum(errs)/len(errs) > max(1.0, 0.025*r)
+                or errs[int(0.95*(len(errs)-1))] > max(2.0, 0.05*r)):
+            continue
+        angs = sorted(math.atan2(p[1]-cy, p[0]-cx) for p in arc)
+        gaps = [(angs[i+1]-angs[i], i) for i in range(len(angs)-1)]
+        gaps.append((angs[0]+2*math.pi-angs[-1], len(angs)-1))
+        gap, gi = max(gaps)
+        span = 2*math.pi - gap
+        if not (0.9 <= span <= 5.6):  # ~52..320 degrees, not a full disc
+            continue
+        if abs(0.5*r*r*span - area) > 0.10 * area:
+            continue
+        a0 = angs[(gi+1) % len(angs)]
+        a1 = a0 + span
+        # non-arc points must lie near the two radial cut lines
+        def line_dev(p, a):
+            return abs((p[0]-cx)*math.sin(a) - (p[1]-cy)*math.cos(a))
+        bad = 0; nonarc = 0
+        for p, d in zip(lp, dists):
+            if math.hypot(p[0]-cx, p[1]-cy) > 0.90 * r:
+                continue
+            nonarc += 1
+            if min(line_dev(p, a0), line_dev(p, a1)) > max(2.2, 0.045*r):
+                bad += 1
+        if nonarc and bad > 0.18 * nonarc:
+            continue
+        score = sum(errs)/len(errs) + (bad / max(nonarc, 1)) * r
+        if best is None or score < best[0]:
+            best = (score, cx, cy, r, a0, a1)
+    if not best:
+        return None
+    _, cx, cy, r, a0, a1 = best
+    # snap radial cuts to horizontal/vertical when close (quarter pie)
+    def snap(a):
+        k = round(a / (math.pi/2)) * (math.pi/2)
+        return k if abs(a-k) < 0.10 else a
+    a0s, a1s = snap(a0), snap(a1)
+    if a1s > a0s + 0.5:
+        a0, a1 = a0s, a1s
+    span = a1 - a0
+    p0 = (cx + r*math.cos(a0), cy + r*math.sin(a0))
+    p1 = (cx + r*math.cos(a1), cy + r*math.sin(a1))
+    large = 1 if span > math.pi else 0
+    return (f"M{cx:.1f} {cy:.1f}L{p0[0]:.1f} {p0[1]:.1f}"
+            f"A{r:.1f} {r:.1f} 0 {large} 1 {p1[0]:.1f} {p1[1]:.1f}Z")
+
+
 def _basic_shape_d(lp):
     """Basic-shape library (user's 25-shape sheet): if a fill contour
     closely matches a known geometric shape, emit the PERFECT version
@@ -475,38 +595,10 @@ def _basic_shape_d(lp):
             if near > 0.25*bw and errs and sum(errs)/len(errs) < 0.03*r:
                 return (f"M{x0:.1f} {flat_y:.1f}A{r:.1f} {r:.1f} 0 0 {sweep} "
                         f"{x1:.1f} {flat_y:.1f}Z")
-    # --- pie/sector: one concave corner = centre, rest on one circle
-    if 0.8 <= bw/max(bh, 1) <= 1.25:
-        simp = _simplify_loop(lp, eps=max(1.6, 0.03*diag))
-        concave = []
-        m = len(simp)
-        for i in range(m):
-            ax, ay = simp[i][0]-simp[i-1][0], simp[i][1]-simp[i-1][1]
-            bx, by = simp[(i+1) % m][0]-simp[i][0], simp[(i+1) % m][1]-simp[i][1]
-            if ax*by-ay*bx < -0.25*math.hypot(ax, ay)*math.hypot(bx, by):
-                concave.append(simp[i])
-        if len(concave) == 1:
-            ccx, ccy = concave[0]
-            if abs(ccx-(x0+x1)/2) > 0.28*bw or abs(ccy-(y0+y1)/2) > 0.28*bh:
-                ccx = None
-            far = [p for p in lp if ccx is not None and math.hypot(p[0]-ccx, p[1]-ccy) > 0.55*max(bw, bh)]
-            if len(far) > 20:
-                radii = [math.hypot(p[0]-ccx, p[1]-ccy) for p in far]
-                r = sorted(radii)[len(radii)//2]
-                if sum(abs(q-r) for q in radii)/len(radii) < 0.035*r:
-                    angs = sorted(math.atan2(p[1]-ccy, p[0]-ccx) for p in far)
-                    gaps = [(angs[i+1]-angs[i], i) for i in range(len(angs)-1)]
-                    gaps.append((angs[0]+2*math.pi-angs[-1], len(angs)-1))
-                    gap, gi = max(gaps)
-                    sector_area = 0.5 * r * r * (2*math.pi-gap)
-                    if 0.6 < gap < 2.6 and abs(sector_area-area) < 0.12*area:
-                        a_start = angs[(gi+1) % len(angs)]
-                        a_end = a_start + (2*math.pi-gap)
-                        p0 = (ccx+r*math.cos(a_start), ccy+r*math.sin(a_start))
-                        p1 = (ccx+r*math.cos(a_end), ccy+r*math.sin(a_end))
-                        large = 1 if 2*math.pi-gap > math.pi else 0
-                        return (f"M{ccx:.1f} {ccy:.1f}L{p0[0]:.1f} {p0[1]:.1f}"
-                                f"A{r:.1f} {r:.1f} 0 {large} 1 {p1[0]:.1f} {p1[1]:.1f}Z")
+    # --- pie/sector: perfect circle + straight radial cuts
+    sector = _sector_d(lp, bw, bh, area)
+    if sector:
+        return sector
     # --- polygon family: triangle..decagon, quad types, star, plus, arrow
     v = []
     for _f in (0.022, 0.035, 0.05, 0.07, 0.09):
@@ -661,6 +753,71 @@ def _basic_shape_d(lp):
     return None
 
 
+def _trim_polyline(xy, trim_start, trim_end):
+    """Shorten a polyline at either end by arc length. Used at
+    junctions: a round linecap centred on the junction point pokes
+    half a line-width past the crossing line (the document-fold
+    horizontal bar overshooting the diagonal, making a '4'). Trimming
+    by ~0.45 width lets the cap just touch the junction instead."""
+    pts = list(xy)
+    for trim, from_start in ((trim_start, True), (trim_end, False)):
+        while trim > 0 and len(pts) >= 2:
+            a, b = (pts[0], pts[1]) if from_start else (pts[-1], pts[-2])
+            seg = math.hypot(b[0]-a[0], b[1]-a[1])
+            if seg <= trim:
+                trim -= seg
+                pts.pop(0 if from_start else -1)
+            else:
+                t = trim / seg
+                p = (a[0] + (b[0]-a[0])*t, a[1] + (b[1]-a[1])*t)
+                if from_start:
+                    pts[0] = p
+                else:
+                    pts[-1] = p
+                trim = 0
+    return pts
+
+
+def _capsule_d(s, shared_start, shared_end, baseline):
+    """Magnifier-handle shape: a thick, straight, diagonal segment
+    attached at one end (junction with the ring) and free at the
+    other. As blob fill its contour is blobby and spikes into the
+    ring; as a stroke its round cap pokes inside the ring. Emit a
+    clean capsule instead: flat chord tucked under the ring, straight
+    sides, semicircular free end — like the original handle.
+    Returns path d or None."""
+    if shared_start == shared_end:
+        return None
+    if not (s["w"] > 1.45 * baseline and 1.1 * s["w"] < s["len"] < 4.5 * s["w"]):
+        return None
+    xy = s["xy"]
+    j, f = (xy[0], xy[-1]) if shared_start else (xy[-1], xy[0])
+    dx, dy = f[0]-j[0], f[1]-j[1]
+    length = math.hypot(dx, dy)
+    if length < 20:
+        return None
+    ang = abs(math.degrees(math.atan2(dy, dx))) % 90
+    if not (18 <= ang <= 72):  # diagonal handle, not a bar/candlestick
+        return None
+    dev = max(abs(dx*(j[1]-y) - dy*(j[0]-x)) / length for x, y in xy)
+    if dev > 0.09 * length:
+        return None
+    ux, uy = dx/length, dy/length
+    vx, vy = -uy, ux
+    hw = s["w"] / 2
+    # flat chord tucked under the ring stroke (drawn after the fill),
+    # so the handle sides emerge from the ring with no gap or spike
+    sx, sy = j[0] - ux*0.12*s["w"], j[1] - uy*0.12*s["w"]
+    a = (sx + vx*hw, sy + vy*hw)
+    b = (f[0] + vx*hw, f[1] + vy*hw)
+    c = (f[0] - vx*hw, f[1] - vy*hw)
+    d = (sx - vx*hw, sy - vy*hw)
+    sweep = 0 if ux*vy - uy*vx > 0 else 1
+    return (f"M{a[0]:.1f} {a[1]:.1f}L{b[0]:.1f} {b[1]:.1f}"
+            f"A{hw:.1f} {hw:.1f} 0 0 {sweep} {c[0]:.1f} {c[1]:.1f}"
+            f"L{d[0]:.1f} {d[1]:.1f}Z")
+
+
 def trace_layers(w, h, layers):
     """layers: [(ink_pixel_set, '#rrggbb')]. Returns (svg, path_count).
 
@@ -679,8 +836,12 @@ def trace_layers(w, h, layers):
         skel = zhang_suen(pts, w, h)
         segs = []
         for path in skeleton_paths(skel, w, h):
-            widths = sorted(max(1.0, 2 * dist.get(p, 1.0) - 1.0) for p in path)
-            med_w = widths[len(widths) // 2]
+            # thickness ~= 2*dist (edge pixel dist=1); 2*dist-1 read
+            # every line ~1px thin once distance became exact
+            widths = sorted(max(1.0, 2 * dist.get(p, 1.0)) for p in path)
+            # 35th percentile, not median: junction/corner pixels inflate
+            # the median (magnifier ring read 18 for a ~15px ring)
+            med_w = widths[int(0.35 * (len(widths) - 1))]
             xy = []
             for p in path:
                 y, x = divmod(p, w)
@@ -769,6 +930,18 @@ def trace_layers(w, h, layers):
                 if hd:
                     d += hd
             shape_comps[cid] = d
+        # endpoint sharing: which segment ends meet at a junction
+        end_map = {}
+        for i, s in enumerate(segs):
+            for end in (0, -1):
+                key = (round(s["xy"][end][0]), round(s["xy"][end][1]))
+                end_map.setdefault(key, []).append(i)
+        for i, s in enumerate(segs):
+            s["shared"] = []
+            for end in (0, -1):
+                key = (round(s["xy"][end][0]), round(s["xy"][end][1]))
+                others = [segs[j]["w"] for j in end_map.get(key, []) if j != i]
+                s["shared"].append(max(others) if others else 0.0)
         for s in segs:
             s["shape"] = _fit_ellipse(s["xy"]) if (
                 len(s["xy"]) > 12 and math.hypot(
@@ -785,6 +958,17 @@ def trace_layers(w, h, layers):
                          or (s["cid"] >= 0 and comps[s["cid"]]["fill_all"]))
             if s["shape"] and s["w"] <= thick:
                 s["fill"] = False  # perfect circle ring = editable stroke
+            s["capsule"] = None
+            # never inside a mostly-filled component: triangle/star/arrow
+            # skeleton branches look like diagonal capsules but are the
+            # interior of a filled shape, not a handle on a ring
+            if (s["cid"] not in shape_comps and not s["shape"]
+                    and not (s["cid"] >= 0 and comps[s["cid"]]["fill_all"])):
+
+                s["capsule"] = _capsule_d(
+                    s, s["shared"][0] > 0, s["shared"][1] > 0, baseline)
+                if s["capsule"]:
+                    s["fill"] = False  # drawn as clean capsule, below
             # tiny skeleton hair on a thick body: drop, fill covers it
             s["drop"] = (not s["fill"] and s["len"] < s["w"] * 0.45
                          and len(s["path"]) < 6)
@@ -796,6 +980,10 @@ def trace_layers(w, h, layers):
         fill_region = {p for p, i in label.items() if segs[i]["fill"]}
         # ink not reached by any skeleton segment: keep as fill, never lose
         fill_region |= {p for p in pts if p not in label}
+        # capsule (handle) pixels: the capsule path replaces their contour
+        capsule_segs = {i for i, s in enumerate(segs) if s.get("capsule")}
+        if capsule_segs:
+            fill_region -= {p for p, i in label.items() if i in capsule_segs}
         done_px = set()
         for cid in shape_comps:
             done_px.update(comps[cid]["pixels"])
@@ -827,9 +1015,14 @@ def trace_layers(w, h, layers):
             if d:
                 out.append(f'<path fill="{color}" fill-rule="evenodd" '
                            f'stroke="none" d="{d}"/>')
+        if capsule_segs:
+            out.append(f'<path fill="{color}" stroke="none" d="'
+                       + "".join(segs[i]["capsule"] for i in sorted(capsule_segs))
+                       + '"/>')
         stroke_out = []
         for s in segs:
-            if s["fill"] or s["drop"] or s["cid"] in shape_comps:
+            if s["fill"] or s["drop"] or s.get("capsule") \
+                    or s["cid"] in shape_comps:
                 continue
             if s.get("shape"):
                 d = _ellipse_d(s["shape"])[:-1]  # open arc pair, stroke
@@ -843,6 +1036,15 @@ def trace_layers(w, h, layers):
                 continue
             xy = _straight(s["xy"]) or _sharpen_corners(s["xy"]) or _chaikin(
                 _rdp(_smooth_xy(s["xy"], 2), 1.3), 2)
+            # junction ends: trim so the round cap touches the crossing
+            # line instead of poking past it (document-fold '4' bar)
+            closed_xy = len(xy) > 2 and math.hypot(
+                xy[0][0]-xy[-1][0], xy[0][1]-xy[-1][1]) <= 2.0
+            if not closed_xy and s["len"] > 3 * s["w"]:
+                trims = [0.45 * s["w"] if s["shared"][k] >= 0.6 * s["w"]
+                         else 0.0 for k in (0, 1)]
+                if any(trims):
+                    xy = _trim_polyline(xy, trims[0], trims[1])
             d = "M" + "L".join(f"{x:.1f} {y:.1f}" for x, y in xy)
             if len(xy) == 1:
                 d += "h0.1"
