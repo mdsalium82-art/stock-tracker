@@ -241,6 +241,100 @@ def _ellipse_d(fit):
             f"A{rx:.1f} {ry:.1f} 0 1 0 {cx-rx:.1f} {cy:.1f}Z")
 
 
+def _smooth_xy(xy, passes=2):
+    """Gaussian-ish smoothing of skeleton points (kills pixel wobble),
+    endpoints fixed so lines never break away from junctions."""
+    pts = list(xy)
+    for _ in range(passes):
+        if len(pts) < 5:
+            break
+        out = [pts[0]]
+        for i in range(1, len(pts) - 1):
+            a = pts[max(0, i - 2)]; b = pts[i - 1]; c = pts[i]
+            d = pts[i + 1]; e = pts[min(len(pts) - 1, i + 2)]
+            out.append(((a[0] + 2*b[0] + 3*c[0] + 2*d[0] + e[0]) / 9,
+                        (a[1] + 2*b[1] + 3*c[1] + 2*d[1] + e[1]) / 9))
+        out.append(pts[-1])
+        pts = out
+    return pts
+
+
+def _fit_arc(xy):
+    """Partial circular arc fit (e.g. refresh ring) -> SVG arc or None.
+
+    Algebraic (Kasa) circle fit; accepted only when radial error is
+    tiny, the angular span is real (>50 deg) and radius is sane, so
+    straight/curvy lines are never forced into circles.
+    """
+    if len(xy) < 18:
+        return None
+    n = len(xy)
+    sx = sum(p[0] for p in xy); sy = sum(p[1] for p in xy)
+    mx, my = sx / n, sy / n
+    suu = svv = suv = suuu = svvv = suvv = svuu = 0.0
+    for x, y in xy:
+        u, v = x - mx, y - my
+        suu += u*u; svv += v*v; suv += u*v
+        suuu += u**3; svvv += v**3; suvv += u*v*v; svuu += v*u*u
+    det = 2 * (suu * svv - suv * suv)
+    if abs(det) < 1e-6:
+        return None
+    uc = (svv * (suuu + suvv) - suv * (svvv + svuu)) / det
+    vc = (suu * (svvv + svuu) - suv * (suuu + suvv)) / det
+    cx, cy = mx + uc, my + vc
+    r = math.sqrt(uc*uc + vc*vc + (suu + svv) / n)
+    xs = [p[0] for p in xy]; ys = [p[1] for p in xy]
+    span_box = max(max(xs)-min(xs), max(ys)-min(ys))
+    if r < 9 or r > 1.5 * max(span_box, 1):
+        return None
+    errs = [abs(math.hypot(x-cx, y-cy) - r) for x, y in xy]
+    if sum(errs)/n > max(0.7, 0.018*r) or max(errs) > max(1.8, 0.05*r):
+        return None
+    angs = [math.atan2(y-cy, x-cx) for x, y in xy]
+    total = 0.0
+    for i in range(1, n):
+        d = angs[i] - angs[i-1]
+        while d > math.pi: d -= 2*math.pi
+        while d < -math.pi: d += 2*math.pi
+        total += d
+    if abs(total) < 1.6:  # < ~50 degrees: not a real arc
+        return None
+    # endpoints snapped onto the perfect circle
+    a0, a1 = angs[0], angs[0] + total
+    p0 = (cx + r*math.cos(a0), cy + r*math.sin(a0))
+    p1 = (cx + r*math.cos(a1), cy + r*math.sin(a1))
+    large = 1 if abs(total) > math.pi else 0
+    sweep = 1 if total > 0 else 0
+    return (f"M{p0[0]:.1f} {p0[1]:.1f}A{r:.1f} {r:.1f} 0 {large} {sweep} "
+            f"{p1[0]:.1f} {p1[1]:.1f}")
+
+
+def _smooth_loop(pts, passes=2):
+    """Closed-loop Chaikin with light weights (less shrink) and sharp
+    corners preserved, so fill edges curve instead of polygon wobble
+    while arrow tips / square corners stay sharp."""
+    for _ in range(passes):
+        n = len(pts)
+        if n < 6:
+            break
+        corners = set()
+        for i in range(n):
+            ax, ay = pts[i][0]-pts[i-1][0], pts[i][1]-pts[i-1][1]
+            bx, by = pts[(i+1) % n][0]-pts[i][0], pts[(i+1) % n][1]-pts[i][1]
+            la, lb = math.hypot(ax, ay), math.hypot(bx, by)
+            if la and lb and (ax*bx+ay*by)/(la*lb) < 0.15:
+                corners.add(i)
+        out = []
+        for i in range(n):
+            x1, y1 = pts[i]; x2, y2 = pts[(i+1) % n]
+            out.append((x1, y1) if i in corners else
+                       (x1*.85+x2*.15, y1*.85+y2*.15))
+            out.append((x2, y2) if (i+1) % n in corners else
+                       (x1*.15+x2*.85, y1*.15+y2*.85))
+        pts = out
+    return pts
+
+
 def _straight(xy):
     """Endpoints if segment is straight (max deviation <=1px), else None."""
     if len(xy) < 3:
@@ -255,6 +349,231 @@ def _straight(xy):
     if abs(dy) <= 1.5: by=ay
     if abs(dx) <= 1.5: bx=ax
     return [(ax,ay),(bx,by)]
+
+
+def _loop_area(lp):
+    return abs(sum(lp[i][0]*lp[(i+1) % len(lp)][1]
+                   - lp[(i+1) % len(lp)][0]*lp[i][1]
+                   for i in range(len(lp)))) / 2
+
+
+def _poly_d(v):
+    return "M" + "L".join(f"{x:.1f} {y:.1f}" for x, y in v) + "Z"
+
+
+def _basic_shape_d(lp):
+    """Basic-shape library (user's 25-shape sheet): if a fill contour
+    closely matches a known geometric shape, emit the PERFECT version
+    (regular polygon, rectangle, star, plus, arrow, semicircle, pie,
+    heart...). Strict fit checks; anything not close returns None and
+    the normal smoothed contour is kept. Circle/ellipse/ring are
+    handled by _fit_ellipse before this is called.
+    """
+    if len(lp) < 24:
+        return None
+    xs = [p[0] for p in lp]; ys = [p[1] for p in lp]
+    x0, x1, y0, y1 = min(xs), max(xs), min(ys), max(ys)
+    bw, bh = x1 - x0, y1 - y0
+    if bw < 16 or bh < 10:
+        return None
+    diag = math.hypot(bw, bh)
+    area = abs(sum(lp[i][0]*lp[(i+1) % len(lp)][1]
+                   - lp[(i+1) % len(lp)][0]*lp[i][1]
+                   for i in range(len(lp)))) / 2
+    # --- semicircle: flat diameter + half circle
+    if 1.65 <= bw / max(bh, 1) <= 2.35:
+        for flat_y, sweep in ((y1, 1), (y0, 0)):
+            near = sum(1 for p in lp if abs(p[1]-flat_y) <= 1.5)
+            cx, r = (x0+x1)/2, bw/2
+            errs = [abs(math.hypot(p[0]-cx, p[1]-flat_y)-r)
+                    for p in lp if abs(p[1]-flat_y) > 2]
+            if near > 0.25*bw and errs and sum(errs)/len(errs) < 0.03*r:
+                return (f"M{x0:.1f} {flat_y:.1f}A{r:.1f} {r:.1f} 0 0 {sweep} "
+                        f"{x1:.1f} {flat_y:.1f}Z")
+    # --- pie/sector: one concave corner = centre, rest on one circle
+    if 0.8 <= bw/max(bh, 1) <= 1.25:
+        simp = _simplify_loop(lp, eps=max(1.6, 0.03*diag))
+        concave = []
+        m = len(simp)
+        for i in range(m):
+            ax, ay = simp[i][0]-simp[i-1][0], simp[i][1]-simp[i-1][1]
+            bx, by = simp[(i+1) % m][0]-simp[i][0], simp[(i+1) % m][1]-simp[i][1]
+            if ax*by-ay*bx < -0.25*math.hypot(ax, ay)*math.hypot(bx, by):
+                concave.append(simp[i])
+        if len(concave) == 1:
+            ccx, ccy = concave[0]
+            if abs(ccx-(x0+x1)/2) > 0.28*bw or abs(ccy-(y0+y1)/2) > 0.28*bh:
+                ccx = None
+            far = [p for p in lp if ccx is not None and math.hypot(p[0]-ccx, p[1]-ccy) > 0.55*max(bw, bh)]
+            if len(far) > 20:
+                radii = [math.hypot(p[0]-ccx, p[1]-ccy) for p in far]
+                r = sorted(radii)[len(radii)//2]
+                if sum(abs(q-r) for q in radii)/len(radii) < 0.035*r:
+                    angs = sorted(math.atan2(p[1]-ccy, p[0]-ccx) for p in far)
+                    gaps = [(angs[i+1]-angs[i], i) for i in range(len(angs)-1)]
+                    gaps.append((angs[0]+2*math.pi-angs[-1], len(angs)-1))
+                    gap, gi = max(gaps)
+                    sector_area = 0.5 * r * r * (2*math.pi-gap)
+                    if 0.6 < gap < 2.6 and abs(sector_area-area) < 0.12*area:
+                        a_start = angs[(gi+1) % len(angs)]
+                        a_end = a_start + (2*math.pi-gap)
+                        p0 = (ccx+r*math.cos(a_start), ccy+r*math.sin(a_start))
+                        p1 = (ccx+r*math.cos(a_end), ccy+r*math.sin(a_end))
+                        large = 1 if 2*math.pi-gap > math.pi else 0
+                        return (f"M{ccx:.1f} {ccy:.1f}L{p0[0]:.1f} {p0[1]:.1f}"
+                                f"A{r:.1f} {r:.1f} 0 {large} 1 {p1[0]:.1f} {p1[1]:.1f}Z")
+    # --- polygon family: triangle..decagon, quad types, star, plus, arrow
+    v = []
+    for _f in (0.022, 0.035, 0.05, 0.07, 0.09):
+        cand = _simplify_loop(lp, eps=max(1.4, _f * diag))
+        while len(cand) > 3:  # prune near-duplicate vertices
+            edges = [math.hypot(cand[(i+1) % len(cand)][0]-cand[i][0],
+                                cand[(i+1) % len(cand)][1]-cand[i][1])
+                     for i in range(len(cand))]
+            i = edges.index(min(edges))
+            if min(edges) > 0.07 * diag:
+                break
+            cand.pop((i+1) % len(cand))
+        v = cand
+        if not (3 <= len(cand) <= 12):
+            continue
+        if len(cand) >= 5 and any(
+                (lambda ax, ay, bx, by: math.hypot(ax, ay) and math.hypot(bx, by)
+                 and (ax*bx+ay*by)/(math.hypot(ax, ay)*math.hypot(bx, by)) > 0.94)(
+                    cand[i][0]-cand[i-1][0], cand[i][1]-cand[i-1][1],
+                    cand[(i+1) % len(cand)][0]-cand[i][0],
+                    cand[(i+1) % len(cand)][1]-cand[i][1])
+                for i in range(len(cand))):
+            continue  # shallow vertices = arc, try coarser / other shapes
+        break
+    if 3 <= len(v) <= 12:
+        va = abs(sum(v[i][0]*v[(i+1) % len(v)][1]
+                     - v[(i+1) % len(v)][0]*v[i][1]
+                     for i in range(len(v)))) / 2
+        sharp = True
+        if len(v) >= 5:
+            for i in range(len(v)):
+                ax, ay = v[i][0]-v[i-1][0], v[i][1]-v[i-1][1]
+                bx, by = v[(i+1) % len(v)][0]-v[i][0], v[(i+1) % len(v)][1]-v[i][1]
+                la, lb = math.hypot(ax, ay), math.hypot(bx, by)
+                if la and lb and (ax*bx+ay*by)/(la*lb) > 0.94:
+                    sharp = False
+        devs = []
+        for px, py in lp[::2]:
+            best = 1e9
+            for i in range(len(v)):
+                ax, ay = v[i]; bx, by = v[(i+1) % len(v)]
+                dx, dy = bx-ax, by-ay
+                t = 0 if dx*dx+dy*dy == 0 else max(0, min(1, ((px-ax)*dx+(py-ay)*dy)/(dx*dx+dy*dy)))
+                best = min(best, math.hypot(px-(ax+t*dx), py-(ay+t*dy)))
+            devs.append(best)
+        if (area and 0.95 < va / area < 1.05 and sharp and devs
+                and max(devs) < max(3.0, 0.05*diag)
+                and sum(devs)/len(devs) < max(1.2, 0.016*diag)):
+            n = len(v)
+            cx = sum(p[0] for p in v) / n; cy = sum(p[1] for p in v) / n
+            radii = [math.hypot(p[0]-cx, p[1]-cy) for p in v]
+            angs = [math.atan2(p[1]-cy, p[0]-cx) for p in v]
+            if n == 10:  # star: alternating outer/inner radii
+                even = radii[0::2]; odd = radii[1::2]
+                hi, lo = max(sum(even)/5, sum(odd)/5), min(sum(even)/5, sum(odd)/5)
+                if (hi > 1.35 * lo and max(even)-min(even) < 0.14*hi
+                        and max(odd)-min(odd) < 0.16*lo):
+                    rot = angs[radii.index(max(radii))]
+                    pts = []
+                    for i in range(10):
+                        r = hi if i % 2 == 0 else lo
+                        a = rot + i * math.pi / 5
+                        pts.append((cx + r*math.cos(a), cy + r*math.sin(a)))
+                    return _poly_d(pts)
+            if 5 <= n <= 10:  # regular polygon pentagon..decagon
+                mr = sum(radii) / n
+                srt = sorted(angs)
+                gaps = [srt[i+1]-srt[i] for i in range(n-1)] + [srt[0]+2*math.pi-srt[-1]]
+                if (max(radii)-min(radii) < 0.09*mr
+                        and max(gaps)-min(gaps) < 0.35*(2*math.pi/n)):
+                    rot = angs[0]
+                    return _poly_d([(cx+mr*math.cos(rot+i*2*math.pi/n),
+                                     cy+mr*math.sin(rot+i*2*math.pi/n))
+                                    for i in range(n)])
+            if n == 4:  # square/rectangle: right angles -> perfect rect
+                angs90 = True
+                for i in range(4):
+                    ax, ay = v[i][0]-v[i-1][0], v[i][1]-v[i-1][1]
+                    bx, by = v[(i+1) % 4][0]-v[i][0], v[(i+1) % 4][1]-v[i][1]
+                    la, lb = math.hypot(ax, ay), math.hypot(bx, by)
+                    if not la or not lb or abs(ax*bx+ay*by)/(la*lb) > 0.08:
+                        angs90 = False
+                if angs90:
+                    if abs(v[0][1]-v[1][1]) < 0.04*bh and abs(v[0][0]-v[3][0]) < 0.04*bw:
+                        return _poly_d([(x0, y0), (x1, y0), (x1, y1), (x0, y1)])
+                    return _poly_d(v)
+            if n in (7, 12):  # arrow / plus: snap coords to shared grid
+                def snap(vals):
+                    groups = []
+                    for val in sorted(vals):
+                        if groups and val - groups[-1][-1] <= 2.5:
+                            groups[-1].append(val)
+                        else:
+                            groups.append([val])
+                    m = {}
+                    for g in groups:
+                        for val in g:
+                            m[val] = sum(g)/len(g)
+                    return m
+                mx = snap([p[0] for p in v]); my = snap([p[1] for p in v])
+                return _poly_d([(mx[p[0]], my[p[1]]) for p in v])
+            # triangle, right triangle, parallelogram, trapezium,
+            # rhombus, kite: straight-edge polygon is already perfect
+            return _poly_d(v)
+    # --- heart: symmetric, top notch, bottom point -> bezier template
+    if 0.82 <= bw/max(bh, 1) <= 1.18:
+        cx = (x0+x1)/2
+        bottom = [p for p in lp if p[1] >= y1-1.5]
+        notch = [p for p in lp if abs(p[0]-cx) < 0.06*bw and y0+0.08*bh < p[1] < y0+0.42*bh]
+        top_l = any(p[0] < cx-0.25*bw and p[1] < y0+0.18*bh for p in lp)
+        top_r = any(p[0] > cx+0.25*bw and p[1] < y0+0.18*bh for p in lp)
+        if (bottom and abs(sum(p[0] for p in bottom)/len(bottom)-cx) < 0.08*bw
+                and notch and top_l and top_r):
+            # symmetry check: mirrored loop points land near the loop
+            grid = {(round(p[0]/3), round(p[1]/3)) for p in lp}
+            hit = tot = 0
+            for p in lp[::3]:
+                tot += 1
+                mx = 2*cx-p[0]
+                if any((round(mx/3)+dx, round(p[1]/3)+dy) in grid
+                       for dx in (-1, 0, 1) for dy in (-1, 0, 1)):
+                    hit += 1
+            if tot and hit/tot > 0.82:
+                w_, h_ = bw, bh
+                return (f"M{cx:.1f} {y0+0.32*h_:.1f}"
+                        f"C{cx-0.08*w_:.1f} {y0+0.10*h_:.1f} {x0+0.06*w_:.1f} {y0:.1f} {x0:.1f} {y0+0.22*h_:.1f}"
+                        f"C{x0:.1f} {y0+0.55*h_:.1f} {cx-0.22*w_:.1f} {y0+0.78*h_:.1f} {cx:.1f} {y1:.1f}"
+                        f"C{cx+0.22*w_:.1f} {y0+0.78*h_:.1f} {x1:.1f} {y0+0.55*h_:.1f} {x1:.1f} {y0+0.22*h_:.1f}"
+                        f"C{x1-0.06*w_:.1f} {y0:.1f} {cx+0.08*w_:.1f} {y0+0.10*h_:.1f} {cx:.1f} {y0+0.32*h_:.1f}Z")
+    # --- crescent: two top tips, outer arc + inner arc (two circles)
+    if 0.9 <= bw/max(bh, 1) <= 1.7 and area < 0.58*bw*bh:
+        cx = (x0+x1)/2
+        left_tip = min((p for p in lp if p[0] < cx), key=lambda p: p[1], default=None)
+        right_tip = min((p for p in lp if p[0] > cx), key=lambda p: p[1], default=None)
+        inner = [p[1] for p in lp if abs(p[0]-cx) < 0.05*bw and p[1] < y1-0.2*bh]
+        if left_tip and right_tip and inner:
+            inner_y = max(inner)
+            if (left_tip[1] < y0+0.15*bh and right_tip[1] < y0+0.15*bh
+                    and left_tip[0] < x0+0.12*bw and right_tip[0] > x1-0.12*bw
+                    and abs(left_tip[1]-right_tip[1]) < 0.12*bh
+                    and y0+0.25*bh < inner_y < y0+0.85*bh):
+                def circle_r(ty, by):
+                    # circle through both tips and (cx, by)
+                    d = by-ty
+                    return abs((bw/2)**2+d*d)/(2*abs(d)) if d else None
+                r_out = circle_r(left_tip[1], y1)
+                r_in = circle_r(left_tip[1], inner_y)
+                if r_out and r_in:
+                    return (f"M{left_tip[0]:.1f} {left_tip[1]:.1f}"
+                            f"A{r_out:.1f} {r_out:.1f} 0 1 0 {right_tip[0]:.1f} {right_tip[1]:.1f}"
+                            f"A{r_in:.1f} {r_in:.1f} 0 0 1 {left_tip[0]:.1f} {left_tip[1]:.1f}Z")
+    return None
 
 
 def trace_layers(w, h, layers):
@@ -309,11 +628,11 @@ def trace_layers(w, h, layers):
             if p0 in comp:
                 continue
             cid = len(comps)
-            stack, area = [p0], 0
+            stack, area, pixels = [p0], 0, []
             comp[p0] = cid
             minx = maxx = p0 % w; miny = maxy = p0 // w
             while stack:
-                q = stack.pop(); area += 1
+                q = stack.pop(); area += 1; pixels.append(q)
                 qy, qx = divmod(q, w)
                 minx = min(minx, qx); maxx = max(maxx, qx)
                 miny = min(miny, qy); maxy = max(maxy, qy)
@@ -323,7 +642,7 @@ def trace_layers(w, h, layers):
                         r = ny * w + nx
                         if r in pts and r not in comp:
                             comp[r] = cid; stack.append(r)
-            comps.append({"area": area, "skellen": 0.0,
+            comps.append({"area": area, "skellen": 0.0, "pixels": pixels,
                           "bw": maxx - minx, "bh": maxy - miny})
         for s in segs:
             s["cid"] = comp.get(s["path"][0], -1)
@@ -335,13 +654,43 @@ def trace_layers(w, h, layers):
                 avg_w > 1.55 * baseline
                 or (avg_w > 1.18 * baseline
                     and max(c["bw"], c["bh"]) < 12 * baseline))
+        # component-level shape library: a whole component matching a
+        # basic shape becomes the perfect geometric version
+        shape_comps = {}
+        for cid, c in enumerate(comps):
+            if c["area"] < 700 or c["bw"] < 18 or c["bh"] < 12:
+                continue
+            if c["area"] < 0.30 * c["bw"] * c["bh"]:
+                continue
+            loops = _contour_loops(set(c["pixels"]), w, h)
+            if not loops:
+                continue
+            loops.sort(key=lambda lp: -abs(sum(
+                lp[i][0]*lp[(i+1) % len(lp)][1]
+                - lp[(i+1) % len(lp)][0]*lp[i][1] for i in range(len(lp)))))
+            d = _basic_shape_d(loops[0])
+            if not d:
+                fit = _fit_ellipse([(float(x), float(y)) for x, y in loops[0]])
+                d = _ellipse_d(fit) if fit and _loop_area(loops[0]) > 0.82*math.pi*fit[2]*fit[3] else None
+            if not d:
+                continue
+            for lp in loops[1:]:  # holes (ring centre etc.) stay cut
+                fit = _fit_ellipse([(float(x), float(y)) for x, y in lp])
+                hd = _ellipse_d(fit) if fit else _basic_shape_d(lp)
+                if not hd:
+                    slp = _smooth_loop(_simplify_loop(lp, eps=0.6), passes=1)
+                    if len(slp) >= 3:
+                        hd = _poly_d(slp)
+                if hd:
+                    d += hd
+            shape_comps[cid] = d
         for s in segs:
             s["shape"] = _fit_ellipse(s["xy"]) if (
                 len(s["xy"]) > 12 and math.hypot(
                     s["xy"][0][0]-s["xy"][-1][0],
                     s["xy"][0][1]-s["xy"][-1][1]) <= 2.5) else None
-            blob = (s["w"] > 1.12 * baseline and s["w"] > baseline + 2.0
-                    and s["len"] < 3.2 * s["w"])
+            blob = (s["w"] > 1.18 * baseline and s["w"] > baseline + 2.0
+                    and s["len"] < 10.0 * s["w"])
             closed = (len(s["xy"]) > 3
                       and math.hypot(s["xy"][0][0] - s["xy"][-1][0],
                                      s["xy"][0][1] - s["xy"][-1][1]) <= 2.0
@@ -362,16 +711,32 @@ def trace_layers(w, h, layers):
         fill_region = {p for p, i in label.items() if segs[i]["fill"]}
         # ink not reached by any skeleton segment: keep as fill, never lose
         fill_region |= {p for p in pts if p not in label}
+        done_px = set()
+        for cid in shape_comps:
+            done_px.update(comps[cid]["pixels"])
+        fill_region -= done_px
         out = []
+        if shape_comps:
+            out.append(f'<path fill="{color}" fill-rule="evenodd" '
+                       f'stroke="none" d="{"".join(shape_comps.values())}"/>')
         if fill_region:
             d = ""
             for lp in _contour_loops(fill_region, w, h):
+                shape_d = _basic_shape_d(lp)
+                if shape_d:
+                    d += shape_d
+                    continue
                 fit = _fit_ellipse([(float(x), float(y)) for x, y in lp])
-                if fit:
+                if fit and _loop_area(lp) > 0.82*math.pi*fit[2]*fit[3]:
                     d += _ellipse_d(fit)  # perfect circle/ellipse cut
                     continue
-                lp = _simplify_loop(lp, eps=0.8)
+                area2 = sum(lp[i][0]*lp[(i+1) % len(lp)][1]
+                            - lp[(i+1) % len(lp)][0]*lp[i][1]
+                            for i in range(len(lp)))
+                hole = area2 < 0  # interior-on-right: holes run CCW
+                lp = _simplify_loop(lp, eps=0.6 if hole else 1.1)
                 if len(lp) >= 3:
+                    lp = _smooth_loop(lp, passes=1 if hole else 2)
                     d += ("M" + "L".join(f"{x:.1f} {y:.1f}" for x, y in lp)
                           + "Z")
             if d:
@@ -379,14 +744,20 @@ def trace_layers(w, h, layers):
                            f'stroke="none" d="{d}"/>')
         stroke_out = []
         for s in segs:
-            if s["fill"] or s["drop"]:
+            if s["fill"] or s["drop"] or s["cid"] in shape_comps:
                 continue
             if s.get("shape"):
                 d = _ellipse_d(s["shape"])[:-1]  # open arc pair, stroke
                 stroke_out.append(
                     f'<path stroke-width="{max(1.2, s["w"]):.1f}" d="{d}"/>')
                 continue
-            xy = _straight(s["xy"]) or _chaikin(_rdp(s["xy"], 1.1), 2)
+            arc = _fit_arc(s["xy"]) if s["len"] >= 30 else None
+            if arc:
+                stroke_out.append(
+                    f'<path stroke-width="{max(1.2, s["w"]):.1f}" d="{arc}"/>')
+                continue
+            xy = _straight(s["xy"]) or _chaikin(
+                _rdp(_smooth_xy(s["xy"], 2), 1.3), 2)
             d = "M" + "L".join(f"{x:.1f} {y:.1f}" for x, y in xy)
             if len(xy) == 1:
                 d += "h0.1"
@@ -396,7 +767,7 @@ def trace_layers(w, h, layers):
             out.append(f'<g fill="none" stroke="{color}" '
                        f'stroke-linecap="round" stroke-linejoin="round">'
                        + "".join(stroke_out) + "</g>")
-        total += len(stroke_out) + (1 if fill_region else 0)
+        total += len(stroke_out) + (1 if fill_region else 0) + len(shape_comps)
         parts.extend(out)
     parts.append("</svg>")
     return "\n".join(parts), total
