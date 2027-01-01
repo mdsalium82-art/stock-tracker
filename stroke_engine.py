@@ -331,8 +331,16 @@ def _fit_arc(xy):
     if r < 9 or r > 1.5 * max(span_box, 1):
         return None
     errs = [abs(math.hypot(x-cx, y-cy) - r) for x, y in xy]
-    if sum(errs)/n > max(0.7, 0.018*r) or max(errs) > max(1.8, 0.05*r):
+    if sum(errs)/n > max(0.7, 0.018*r):
         return None
+    if max(errs) > max(1.8, 0.05*r):
+        # Flat-cut arc ends (target inner ring): the skeleton turns
+        # inward at the cut, so a few END points sit off the circle
+        # while the arc body is exact. Accept only that pattern.
+        bad = [i for i, e in enumerate(errs) if e > max(1.8, 0.05*r)]
+        edge = max(4, int(0.05 * n))
+        if len(bad) > 0.04 * n or any(edge <= i < n - edge for i in bad):
+            return None
     angs = [math.atan2(y-cy, x-cx) for x, y in xy]
     total = 0.0
     for i in range(1, n):
@@ -365,7 +373,7 @@ def _smooth_loop(pts, passes=2):
             ax, ay = pts[i][0]-pts[i-1][0], pts[i][1]-pts[i-1][1]
             bx, by = pts[(i+1) % n][0]-pts[i][0], pts[(i+1) % n][1]-pts[i][1]
             la, lb = math.hypot(ax, ay), math.hypot(bx, by)
-            if la and lb and (ax*bx+ay*by)/(la*lb) < 0.5:
+            if la and lb and (ax*bx+ay*by)/(la*lb) < 0.72:
                 corners.add(i)
         out = []
         for i in range(n):
@@ -644,9 +652,18 @@ def _basic_shape_d(lp):
                 t = 0 if dx*dx+dy*dy == 0 else max(0, min(1, ((px-ax)*dx+(py-ay)*dy)/(dx*dx+dy*dy)))
                 best = min(best, math.hypot(px-(ax+t*dx), py-(ay+t*dy)))
             devs.append(best)
+        # Many-vertex polygons get a tight fit bar: a rounded clip /
+        # checklist box simplifies to an 8-12-gon with several px of
+        # deviation, and accepting it turns round domes pointed and
+        # rounded boxes chamfered. Real basic shapes (incl. octagon,
+        # star, plus) fit within ~2px. Few-vertex shapes keep the
+        # looser bar (raster triangle/arrow edges deviate more).
+        tight = len(v) >= 8
         if (area and 0.95 < va / area < 1.05 and sharp and devs
-                and max(devs) < max(3.0, 0.05*diag)
-                and sum(devs)/len(devs) < max(1.2, 0.016*diag)):
+                and max(devs) < (max(2.6, 0.030*diag) if tight
+                                 else max(3.0, 0.05*diag))
+                and sum(devs)/len(devs) < (max(1.0, 0.012*diag) if tight
+                                           else max(1.2, 0.016*diag))):
             n = len(v)
             cx = sum(p[0] for p in v) / n; cy = sum(p[1] for p in v) / n
             radii = [math.hypot(p[0]-cx, p[1]-cy) for p in v]
@@ -924,7 +941,7 @@ def trace_layers(w, h, layers):
                 fit = _fit_ellipse([(float(x), float(y)) for x, y in lp])
                 hd = _ellipse_d(fit) if fit else _basic_shape_d(lp)
                 if not hd:
-                    slp = _smooth_loop(_simplify_loop(lp, eps=0.6), passes=1)
+                    slp = _smooth_loop(_simplify_loop(lp, eps=0.9), passes=2)
                     if len(slp) >= 3:
                         hd = _poly_d(slp)
                 if hd:
@@ -958,11 +975,25 @@ def trace_layers(w, h, layers):
                          or (s["cid"] >= 0 and comps[s["cid"]]["fill_all"]))
             if s["shape"] and s["w"] <= thick:
                 s["fill"] = False  # perfect circle ring = editable stroke
+            # thick arc band (target inner ring): skeleton is a clean
+            # circular arc but width makes it a "blob" fill, whose
+            # contour comes out lumpy. A strict arc fit -> perfect
+            # arc stroke at the band width instead.
+            s["arc"] = None
+            if (s["fill"] and not s["shape"] and s["len"] >= 60
+                    and s["len"] > 3.0 * s["w"]
+                    and s["w"] <= 2.4 * baseline
+                    and s["cid"] not in shape_comps
+                    and not (s["cid"] >= 0 and comps[s["cid"]]["fill_all"]
+                             and s["len"] < 0.55 * comps[s["cid"]]["skellen"])):
+                s["arc"] = _fit_arc(s["xy"])
+                if s["arc"]:
+                    s["fill"] = False
             s["capsule"] = None
             # never inside a mostly-filled component: triangle/star/arrow
             # skeleton branches look like diagonal capsules but are the
             # interior of a filled shape, not a handle on a ring
-            if (s["cid"] not in shape_comps and not s["shape"]
+            if (s["cid"] not in shape_comps and not s["shape"] and not s.get("arc")
                     and not (s["cid"] >= 0 and comps[s["cid"]]["fill_all"])):
 
                 s["capsule"] = _capsule_d(
@@ -1007,9 +1038,9 @@ def trace_layers(w, h, layers):
                             - lp[(i+1) % len(lp)][0]*lp[i][1]
                             for i in range(len(lp)))
                 hole = area2 < 0  # interior-on-right: holes run CCW
-                lp = _simplify_loop(lp, eps=0.6 if hole else 1.1)
+                lp = _simplify_loop(lp, eps=0.9 if hole else 1.1)
                 if len(lp) >= 3:
-                    lp = _smooth_loop(lp, passes=1 if hole else 2)
+                    lp = _smooth_loop(lp, passes=2 if hole else 3)
                     d += ("M" + "L".join(f"{x:.1f} {y:.1f}" for x, y in lp)
                           + "Z")
             if d:
@@ -1030,7 +1061,7 @@ def trace_layers(w, h, layers):
                 stroke_out.append(
                     f'<path stroke-width="{max(1.2, s["w"]):.1f}" d="{d}"/>')
                 continue
-            arc = _fit_arc(s["xy"]) if s["len"] >= 30 else None
+            arc = s.get("arc") or (_fit_arc(s["xy"]) if s["len"] >= 30 else None)
             if arc:
                 stroke_out.append(
                     f'<path stroke-width="{max(1.2, s["w"]):.1f}" d="{arc}"/>')
@@ -1340,6 +1371,46 @@ def split_designs(w, h, layers, max_designs=40):
                 kept.append(b)
         if kept:
             boxes = kept
+    # Merge small detached parts into their main design: sparkle marks
+    # above a card and a laptop base line below the screen are parts
+    # of one design, not designs of their own (a 4-icon row split
+    # into 8). A small box merges only when it sits close to a main
+    # box (gap small vs main height) and aligns with it horizontally,
+    # so a genuinely small grid design (shape-sheet MINUS, far from
+    # its neighbours) stays separate.
+    if len(boxes) >= 3:
+        max_bh = max(b[3] - b[1] + 1 for b in boxes)
+        max_ink = max(b[4] for b in boxes)
+        mains = [list(b) for b in boxes
+                 if b[3] - b[1] + 1 >= 0.45 * max_bh and b[4] >= 0.12 * max_ink]
+        # only truly small parts merge; medium boxes are designs
+        smalls = [b for b in boxes if list(b) not in mains
+                  and (b[3] - b[1] + 1 < 0.25 * max_bh
+                       or (b[3] - b[1] + 1 < 0.35 * max_bh
+                           and b[4] < 0.05 * max_ink))]
+        mediums = [b for b in boxes if list(b) not in mains and b not in smalls]
+        if mains and smalls:
+            kept_small = []
+            for b in smalls:
+                best, best_gap = None, None
+                for m in mains:
+                    dx = max(m[0] - b[2], b[0] - m[2], 0)
+                    dy = max(m[1] - b[3], b[1] - m[3], 0)
+                    gap = math.hypot(dx, dy)
+                    cx_b = (b[0] + b[2]) / 2
+                    aligned = (min(b[2], m[2]) - max(b[0], m[0]) > 0
+                               or m[0] - 0.2 * (m[2] - m[0]) <= cx_b
+                               <= m[2] + 0.2 * (m[2] - m[0]))
+                    if aligned and (best_gap is None or gap < best_gap):
+                        best, best_gap = m, gap
+                main_bh = best[3] - best[1] + 1 if best else 0
+                if best is not None and best_gap <= max(14, 0.22 * main_bh):
+                    best[0] = min(best[0], b[0]); best[1] = min(best[1], b[1])
+                    best[2] = max(best[2], b[2]); best[3] = max(best[3], b[3])
+                    best[4] += b[4]
+                else:
+                    kept_small.append(b)
+            boxes = [tuple(m) for m in mains] + mediums + kept_small
     if len(boxes) > max_designs:
         dropped += len(boxes) - max_designs
         boxes = sorted(boxes, key=lambda b: -b[4])[:max_designs]
